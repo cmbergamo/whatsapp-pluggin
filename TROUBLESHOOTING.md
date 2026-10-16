@@ -180,6 +180,25 @@ Este guia reúne o histórico completo de erros encontrados durante o desenvolvi
 
 ---
 
+### 13. `Código de erro: Out of Memory` na Exportação de Contas com Histórico Grande
+
+- **Sintoma**: ao exportar uma conta com muito histórico, aparece `Código de erro: Out of Memory` e a aba do WhatsApp Web fica em branco/congelada; em outros casos o popup simplesmente falha ou o navegador descarta a extensão.
+- **Causa Raiz** (acúmulo em 3 camadas):
+  - **Service worker (`exporter.ts`)**: `fetchAllData` coletava as mensagens de TODAS as conversas num único array antes de gerar o arquivo — dezenas/histórico de anos = centenas de milhares de objetos retidos simultaneamente.
+  - **Popup**: o dataset completo trafegava por `chrome.runtime.sendMessage` e era re-serializado inteiro (`JSON.stringify` / `atob` + `Uint8Array`) — picos de memória de 2 a 3x o tamanho final do arquivo.
+  - **Aba do WhatsApp (`injected.ts`)**: a hidratação do item 12 carrega o histórico inteiro de cada chat no `MsgStore` (`chat.msgs`), e o WhatsApp **não descarrega** essas mensagens sozinho — exportar N conversas grandes mantém N históricos inteiros na memória do renderer até estourá-lo.
+- **Solução Aplicada** (arquivos: `extension/src/background/exporter.ts`, `extension/src/background/index.ts`, `extension/src/popup/popup.ts`, `extension/src/content/injected.ts`, `extension/test/exporter.test.mjs`):
+  - **Exportação fragmentada por chat**: o popup pede a lista (`POPUP_EXPORT_LIST`) e exporta UMA conversa por requisição (`POPUP_EXPORT_CHAT`); cada conversa vira um arquivo próprio (`whatsapp-<chat>-<timestamp>.json|.sqlite`) baixado imediatamente. Só uma conversa reside em memória por vez.
+  - **Liberação do store por chat**: novo comando `WPP_RELEASE_CHAT` reseta `chat.msgs` + `msgLoadState` de cada conversa já exportada (fire-and-forget). Guardas: nunca no chat ativo/visível, nunca com carga em andamento — o WhatsApp reidrata do IndexedDB quando o chat for aberto de novo.
+  - **Conversão base64 em blocos** de 32KB (`uint8ToBase64`) no lugar do loop byte-a-byte com concatenação de string.
+  - Falha numa conversa não aborta a exportação: registra e segue; o popup mostra o resumo das falhas na caixa de erro.
+  - **Downloads via API `chrome.downloads`** (permissão `downloads`): com `a.click()` + blob URL, o Chrome disparava o prompt "Este site deseja baixar vários arquivos?" a partir do 2º arquivo; esse prompt rouba o foco do popup e o Chrome o **destrói ao perder foco**, abortando o loop (só a primeira conversa era exportada). A API de downloads não mostra prompt nem tira foco.
+  - **Loop no service worker, não no popup**: mesmo com a API de downloads, manter o loop no popup era frágil (fechar a janela abortava a exportação). O loop passou a rodar no background (`POPUP_EXPORT_START` + eventos `EXPORT_PROGRESS`); o popup só dispara e mostra progresso, e readapta a UI ao reabrir (`POPUP_EXPORT_STATUS`). Os arquivos são baixados via `data:` URL (blob URLs não existem em service worker).
+- **Verificação**: `node extension/test/exporter.test.mjs` (6 testes; Teste 6 = escopo, isolamento por chat e dataset unitário) ✓; `npx tsc --noEmit -p extension/tsconfig.json` ✓; `npm run build:extension` + checagem Regra 1 (IIFE sem `import`) ✓; `npm test` → exit 0 ✓.
+- **Lição**: com histórico "ilimitado" vindo do IndexedDB, o gargalo nunca é o arquivo final — é o **pico de retenção**. Processe um chat por vez, baixe antes do próximo e devolva a memória ao WhatsApp ao terminar cada um.
+
+---
+
 ## 🩺 Checklist Rápido de Diagnóstico para o Desenvolvedor
 
 Se algo não estiver funcionando:

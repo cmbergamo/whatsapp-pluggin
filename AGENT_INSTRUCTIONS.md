@@ -4,7 +4,7 @@ Este guia contém as **regras inegociáveis, convenções arquiteturais e armadi
 
 ---
 
-## ⚠️ As 9 Regras Inegociáveis do Projeto
+## ⚠️ As 10 Regras Inegociáveis do Projeto
 
 ### Regra 1: Content Scripts Devem Ser IIFE Puro (Sem Imports)
 - **Problema**: O Chrome Manifest V3 **não suporta** instruções `import` ou `export` em arquivos declarados na seção `content_scripts` do `manifest.json`. Se o bundler emitir um `import { ... } from "chunks/..."`, o Chrome abortará a injeção com `Uncaught SyntaxError: Cannot use import statement outside a module`.
@@ -81,6 +81,21 @@ Este guia contém as **regras inegociáveis, convenções arquiteturais e armadi
   grep -nE "import \* as WPP|await WPP\.|typeof WPP " extension/src/content/injected.ts && echo "REGREDIU" || echo "OK: acesso via resolveWpp()"
   # Bundle popula self.WPP antes do boot (Regra 1 + ordem de execução):
   node -e 'const f=require("fs").readFileSync("extension/dist/content/injected.js","utf8"); const a=f.search(/self\.WPP\s*=/), b=f.indexOf("__WA_BRIDGE_MAIN_LOADED__"); if(a<0||b<0||a>b) throw new Error("wa-js não populou self.WPP antes da guarda"); console.log("OK")'
+  ```
+
+### Regra 10: Exportação Sempre Fragmentada por Chat e Dirigida pelo Service Worker
+- **Problema**: exportar o histórico inteiro acumulando todas as conversas em memória (um `collectedMessages` global + `JSON.stringify`/`base64` do dataset completo) estoura o heap em contas com histórico grande — sintoma clássico: `Código de erro: Out of Memory` e a aba do WhatsApp em branco. O WhatsApp Web **não descarrega** as mensagens hidratadas no `MsgStore` (`chat.msgs`): exportar N conversas grandes mantém N históricos inteiros no renderer até derrubá-lo. E o loop de exportação **não pode viver no popup**: popup de extensão é destruído ao perder foco (prompt de download, clique fora) e o loop morre no meio.
+- **Diretriz**:
+  - **Um chat por vez, um arquivo por conversa**: usar `DatasetExporter.listTargetChats()` + `fetchChatMessages()` (nunca `fetchAllData` no fluxo do popup — ele é só compatibilidade da bridge). Cada conversa vira `whatsapp-<chat>-<ts>.json|.sqlite`, baixada antes de processar a próxima.
+  - **Loop no service worker**: `POPUP_EXPORT_START` dispara `runPerChatExport()` no background; progresso via eventos `EXPORT_PROGRESS`; estado consultável com `POPUP_EXPORT_STATUS`. Fechar o popup não aborta a exportação.
+  - **Downloads via `chrome.downloads`** (permissão `downloads` no manifest): `a.click()` com blob URL dispara o prompt "Este site deseja baixar vários arquivos?" a partir do 2º arquivo, que rouba o foco e destrói o popup. Em service worker não existe `URL.createObjectURL` — usar `data:` URLs.
+  - **Liberar o store após cada chat**: chamar `WPP_RELEASE_CHAT` (best-effort, fire-and-forget) após exportar cada conversa; o handler pula o chat ativo/visível e cargas em andamento. Ver `TROUBLESHOOTING.md` itens 12 e 13.
+- **Verificação**:
+  ```bash
+  # Fluxo do popup não regrediu para dataset único:
+  grep -n "POPUP_TRIGGER_EXPORT\|fetchAllData" extension/src/popup/popup.ts && echo "REGREDIU" || echo "OK"
+  # Loop no SW e permissão de downloads presente:
+  grep -q '"downloads"' extension/manifest.json && grep -q "runPerChatExport" extension/src/background/index.ts && echo "OK" || echo "REGREDIU"
   ```
 
 ---

@@ -8,14 +8,6 @@ interface PopupStatusData {
   integrationConfig: IntegrationConfig;
 }
 
-interface ExportResponseData {
-  format: 'json' | 'sqlite';
-  json?: unknown;
-  base64?: string;
-  totalChats?: number;
-  totalMessages?: number;
-}
-
 // Master Switch
 const masterSwitchCard = document.getElementById('master-switch-card') as HTMLElement;
 const masterIntegrationToggle = document.getElementById('master-integration-toggle') as HTMLInputElement;
@@ -306,28 +298,29 @@ btnSaveIntegration.addEventListener('click', async () => {
   }
 });
 
-// Ouvinte de Progresso da Exportação
-chrome.runtime.onMessage.addListener((msg: unknown) => {
-  if (!msg || typeof msg !== 'object') return;
-  const m = msg as Record<string, unknown>;
-  if (m.type === 'EXPORT_PROGRESS' && m.payload && typeof m.payload === 'object') {
-    const p = m.payload as Record<string, unknown>;
-    exportProgressContainer.classList.remove('hidden');
-    exportStatusText.textContent = String(p.currentChatName || 'Processando...');
-    const percent = Math.min(100, Math.max(0, Number(p.percent) || 0));
-    exportPercentText.textContent = `${percent}%`;
-    exportProgressBar.style.width = `${percent}%`;
-  }
-});
-
 // Ações de Exportação
+//
+// Fluxo fragmentado dirigido pelo SERVICE WORKER: o popup dispara
+// POPUP_EXPORT_START e acompanha EXPORT_PROGRESS. O loop roda no background
+// (uma conversa por vez, arquivo baixado via chrome.downloads), então fechar
+// o popup não aborta a exportação e não há prompt de múltiplos downloads.
+
+interface ExportProgressPayload {
+  running?: boolean;
+  exportedFiles?: number;
+  failures?: string[];
+  currentChatName?: string;
+  percent?: number;
+  done?: boolean;
+}
+
 async function handleExport(format: 'json' | 'sqlite'): Promise<void> {
   const scope = exportScope.value as 'all' | 'contacts' | 'groups';
   const sanitizePii = exportPii.checked;
   const includeQuotedFaq = exportFaq.checked;
 
   exportProgressContainer.classList.remove('hidden');
-  exportStatusText.textContent = 'Iniciando extração do WhatsApp...';
+  exportStatusText.textContent = 'Iniciando exportação...';
   exportPercentText.textContent = '0%';
   exportProgressBar.style.width = '0%';
 
@@ -335,60 +328,46 @@ async function handleExport(format: 'json' | 'sqlite'): Promise<void> {
   btnExportSqlite.disabled = true;
 
   try {
-    const filterOptions: ExportFilterOptions & { format: 'json' | 'sqlite' } = {
-      format,
-      scope,
-      sanitizePii,
-      includeQuotedFaq
-    };
-
     const res = await chrome.runtime.sendMessage({
-      type: 'POPUP_TRIGGER_EXPORT',
-      payload: filterOptions
-    }) as { success: boolean; data?: ExportResponseData; error?: string };
+      type: 'POPUP_EXPORT_START',
+      payload: { format, scope, sanitizePii, includeQuotedFaq } as ExportFilterOptions & { format: 'json' | 'sqlite' }
+    }) as { success: boolean; error?: string };
 
-    if (!res || !res.success || !res.data) {
-      throw new Error(res?.error || 'Erro durante a exportação.');
+    if (!res || !res.success) {
+      throw new Error(res?.error || 'Erro ao iniciar a exportação.');
     }
 
-    exportPercentText.textContent = '100%';
-    exportProgressBar.style.width = '100%';
-    exportStatusText.textContent = 'Arquivo gerado com sucesso! Iniciando download...';
-
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-
-    if (format === 'json') {
-      const jsonBlob = new Blob([JSON.stringify(res.data.json, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(jsonBlob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `whatsapp-dataset-${timestamp}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-    } else if (format === 'sqlite' && res.data.base64) {
-      const binaryString = atob(res.data.base64);
-      const len = binaryString.length;
-      const bytes = new Uint8Array(len);
-      for (let i = 0; i < len; i++) {
-        bytes[i] = binaryString.charCodeAt(i);
-      }
-      const sqliteBlob = new Blob([bytes], { type: 'application/x-sqlite3' });
-      const url = URL.createObjectURL(sqliteBlob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `whatsapp-dataset-${timestamp}.sqlite`;
-      a.click();
-      URL.revokeObjectURL(url);
-    }
-
+    exportStatusText.textContent = 'Exportando conversas (pode fechar este popup — ela continua em segundo plano)...';
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     alert(`Erro na exportação: ${errorMsg}`);
-  } finally {
     btnExportJson.disabled = false;
     btnExportSqlite.disabled = false;
   }
 }
+
+// Ouvinte de progresso (eventos enviados pelo service worker durante o loop)
+chrome.runtime.onMessage.addListener((msg: unknown) => {
+  if (!msg || typeof msg !== 'object') return;
+  const m = msg as Record<string, unknown>;
+  if (m.type !== 'EXPORT_PROGRESS' || !m.payload || typeof m.payload !== 'object') return;
+
+  const p = m.payload as ExportProgressPayload;
+  exportProgressContainer.classList.remove('hidden');
+  exportStatusText.textContent = p.currentChatName || 'Processando...';
+  const percent = Math.min(100, Math.max(0, Number(p.percent) || 0));
+  exportPercentText.textContent = `${percent}%`;
+  exportProgressBar.style.width = `${percent}%`;
+
+  if (p.done) {
+    btnExportJson.disabled = false;
+    btnExportSqlite.disabled = false;
+    if (p.failures && p.failures.length > 0) {
+      errorBox.classList.remove('hidden');
+      errorMessageDetail.textContent = `Conversas que falharam na exportação:\n${p.failures.join('\n')}`;
+    }
+  }
+});
 
 btnExportJson.addEventListener('click', () => handleExport('json'));
 btnExportSqlite.addEventListener('click', () => handleExport('sqlite'));
@@ -425,6 +404,24 @@ async function loadStoredSettings(): Promise<void> {
 // Inicialização
 loadStoredSettings();
 void refreshStatus();
+
+// Se uma exportação está em andamento (popup foi fechado e reaberto),
+// readapta a UI em vez de mostrar os botões prontos.
+void chrome.runtime
+  .sendMessage({ type: 'POPUP_EXPORT_STATUS' })
+  .then((res: unknown) => {
+    const r = res as { success?: boolean; data?: { running?: boolean; currentChatName?: string; percent?: number } } | undefined;
+    if (r?.success && r.data?.running) {
+      exportProgressContainer.classList.remove('hidden');
+      exportStatusText.textContent = r.data.currentChatName || 'Exportação em andamento...';
+      const percent = Math.min(100, Math.max(0, Number(r.data.percent) || 0));
+      exportPercentText.textContent = `${percent}%`;
+      exportProgressBar.style.width = `${percent}%`;
+      btnExportJson.disabled = true;
+      btnExportSqlite.disabled = true;
+    }
+  })
+  .catch(() => {});
 setInterval(() => {
   void refreshStatus();
 }, 1500);

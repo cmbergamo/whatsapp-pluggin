@@ -63,6 +63,7 @@ O projeto é estruturado em um monorepo gerenciado por npm workspaces:
   - Captura eventos globais (`chat.new_message`, `conn.authenticated`, `conn.logout`).
   - Executa operações de criação de conversa (`WPP.chat.find`, `openChatBottom`) e envio direto (`sendTextMessage`).
   - **Hidrata histórico antigo na exportação** (`WPP_GET_MESSAGES`): o WhatsApp Web só mantém em memória (`MsgStore` / `chat.msgs`) as mensagens já carregadas na aba; o resto vive no IndexedDB. Enquanto a página vier vazia/parcial, chama `ChatModel.loadEarlierMsgs()` (e `loadRecentMsgs()` quando o store está vazio) até completar o `count`, esgotar (`chat.msgs.msgLoadState.noEarlierMsgs`) ou estourar o prazo, respondendo também o campo `exhausted`. Ver `TROUBLESHOOTING.md` item 12.
+  - **Libera mensagens após a exportação** (`WPP_RELEASE_CHAT`): reseta `chat.msgs` + `msgLoadState` de uma conversa já exportada (pulando o chat ativo e cargas em andamento) para o renderer não reter históricos inteiros. Ver `TROUBLESHOOTING.md` item 13.
 - **Comunicação**: Ouve e despacha eventos exclusivamente via `window.postMessage` com o payload tipado `MessageProtocol`.
 - **Formato de Build**: **IIFE 100% autocontido** compilado via `esbuild`. **Nunca deve conter instruções `import` ou `export`** no arquivo final.
 
@@ -84,7 +85,7 @@ O projeto é estruturado em um monorepo gerenciado por npm workspaces:
   - Orquestrador de mensageria e ciclo de vida.
   - Mantém a instância do `HumanizerEngine`: gerencia fila com prioridade (`normal` vs `high`), rate limit sliding window e dead-letter queue.
   - Mantém o `IntegrationEngine`: executa Webhooks HTTP de saída (Push) e polling de fila externa (Pull) quando o Master Switch estiver ligado.
-  - Executa o `DatasetExporter`: extração paginada de conversas, sanitização de PII e compilação do banco SQLite via WebAssembly (`sql.js`).
+  - Executa o `DatasetExporter`: extração paginada de conversas, sanitização de PII e compilação do banco SQLite via WebAssembly (`sql.js`). A exportação é **fragmentada por chat e dirigida pelo service worker** (`POPUP_EXPORT_START` + eventos `EXPORT_PROGRESS`): uma conversa é exportada e baixada por vez via `chrome.downloads` (permissão `downloads`), sobrevivendo ao fechamento do popup; após cada conversa o background dispara `WPP_RELEASE_CHAT` para liberar as mensagens hidratadas do `MsgStore` na aba (evita `Out of Memory` com histórico grande).
   - Keep-Alive: alarme `chrome.alarms` a cada 15 segundos para evitar suspensão prematura do worker.
 
 ---

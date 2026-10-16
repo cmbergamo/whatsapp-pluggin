@@ -352,10 +352,90 @@ async function testPartialPageContinuation() {
   console.log(`✓ Histórico completo recuperado (${messages.length}/${TOTAL} msgs em ${calls} chamadas, ${hydrationFailures} falhas de hidratação contornadas)`);
 }
 
+// 6. Fluxo fragmentado: um arquivo por chat (listTargetChats + fetchChatMessages)
+async function testPerChatExport() {
+  console.log('\n[Teste 6] Fluxo por chat: lista filtrada + paginação isolada por conversa...');
+  const { DatasetExporter } = await import('../src/background/exporter.ts');
+
+  const contact = { id: '5511888887777@c.us', name: 'Cliente A', isGroup: false, unreadCount: 0, timestamp: 1710002500 };
+  const group = { id: '5511123456789@g.us', name: 'Grupo Vendas', isGroup: true, unreadCount: 0, timestamp: 1710002600 };
+
+  // Históricos distintos por chat (a paginação nunca deve misturar conversas)
+  const historyByChat = {
+    [contact.id]: Array.from({ length: 30 }, (_, i) => ({
+      id: `true_${contact.id}_${30 - i}@false`,
+      chatId: contact.id,
+      from: contact.id,
+      to: 'me',
+      body: `Contato msg ${30 - i}`,
+      type: 'chat',
+      timestamp: 1710000000 + (30 - i),
+      datetime: new Date((1710000000 + (30 - i)) * 1000).toISOString(),
+      fromMe: i % 2 === 0,
+      isGroup: false,
+      hasMedia: false
+    })),
+    [group.id]: Array.from({ length: 15 }, (_, i) => ({
+      id: `true_${group.id}_${15 - i}@false`,
+      chatId: group.id,
+      from: '5511000001111@c.us',
+      to: group.id,
+      body: `Grupo msg ${15 - i}`,
+      type: 'chat',
+      timestamp: 1710001000 + (15 - i),
+      datetime: new Date((1710001000 + (15 - i)) * 1000).toISOString(),
+      fromMe: false,
+      isGroup: true,
+      hasMedia: false
+    }))
+  };
+
+  const exporter = new DatasetExporter({
+    getChats: async () => [contact, group],
+    getMessages: async (chatId, count, before) => {
+      const all = historyByChat[chatId] ?? [];
+      if (!before) return { messages: all.slice(0, count), exhausted: false };
+      const anchorIndex = all.findIndex((m) => m.id === before);
+      if (anchorIndex === -1) return { messages: [], exhausted: true };
+      return { messages: all.slice(anchorIndex, anchorIndex + count), exhausted: anchorIndex + count >= all.length };
+    }
+  });
+
+  const filter = { scope: 'all', sanitizePii: false, includeQuotedFaq: false };
+
+  // Filtragem por escopo
+  const contactsOnly = await exporter.listTargetChats({ ...filter, scope: 'contacts' });
+  assert.deepStrictEqual(contactsOnly.map((c) => c.id), [contact.id], 'scope=contacts deve excluir grupos');
+  const groupsOnly = await exporter.listTargetChats({ ...filter, scope: 'groups' });
+  assert.deepStrictEqual(groupsOnly.map((c) => c.id), [group.id], 'scope=groups deve excluir contatos');
+  const allChats = await exporter.listTargetChats(filter);
+  assert.strictEqual(allChats.length, 2, 'scope=all deve devolver as duas conversas');
+
+  // Paginação isolada por chat — cada "arquivo" só vê o próprio histórico
+  for (const chat of allChats) {
+    const expected = historyByChat[chat.id].length;
+    const messages = await exporter.fetchChatMessages(chat, filter);
+    assert.strictEqual(messages.length, expected, `${chat.name}: esperava ${expected} mensagens`);
+
+    for (const msg of messages) {
+      assert.strictEqual(msg.chatId, chat.id, `${chat.name}: mensagem de outra conversa contaminou o lote`);
+    }
+
+    // Dataset do "arquivo" deste chat
+    const dataset = exporter.generateJsonDataset([chat], messages, filter);
+    assert.strictEqual(dataset.chats.length, 1, 'Dataset por chat deve conter exatamente 1 chat');
+    assert.strictEqual(dataset.metadata.totalChats, 1, 'metadata.totalChats deve ser 1');
+    assert.strictEqual(dataset.metadata.totalMessages, expected, 'metadata.totalMessages por chat');
+  }
+
+  console.log('✓ Filtragem de escopo, paginação isolada e dataset por chat validados');
+}
+
 testSqliteGeneration()
   .then(() => testPaginationDedup())
   .then(() => testPaginationStallGuard())
   .then(() => testPartialPageContinuation())
+  .then(() => testPerChatExport())
   .then(() => {
     console.log('\n🎉 TODOS OS TESTES DO EXPORTER PASSARAM COM SUCESSO!\n');
   })

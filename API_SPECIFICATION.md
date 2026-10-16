@@ -30,7 +30,10 @@ export interface MessageProtocol<T = unknown> {
 | `POPUP_DIRECT_SEND` | Popup | Background | Disparo manual imediato | `{"to": "55...", "message": "Texto", "priority": "high"}` |
 | `POPUP_RETRY_QUEUE` | Popup | Background | Força reprocessamento da fila | `{}` |
 | `POPUP_CLEAR_QUEUE` | Popup | Background | Esvazia a fila pendente e zera erros | `{}` |
-| `POPUP_TRIGGER_EXPORT`| Popup | Background | Dispara extração paginada | `{"format": "sqlite" \| "json", "scope": "contacts"}` |
+| `POPUP_EXPORT_START` | Popup | Background | Inicia a exportação fragmentada no service worker (uma conversa por vez, um arquivo por conversa); o loop roda em segundo plano e sobrevive ao fechamento do popup | Req: `{"format": "sqlite" \| "json", "scope": "contacts", "sanitizePii": true, "includeQuotedFaq": true}` · Res: `{success, data: {totalChats}}` |
+| `POPUP_EXPORT_STATUS` | Popup | Background | Estado atual da exportação em andamento (para o popup readaptar a UI ao reabrir no meio) | Res: `{success, data: {running, format, totalChats, processedChats, exportedFiles, failures, currentChatName, percent}}` |
+| `EXPORT_PROGRESS` | Background | Popup | Evento de progresso emitido durante o loop de exportação | `{"running", "processedChats", "exportedFiles", "failures": string[], "currentChatName", "percent", "done"}` |
+| `WPP_RELEASE_CHAT` | Background | Injected (MAIN) | Libera as mensagens hidratadas de uma conversa já exportada do MsgStore (evita Out of Memory na aba com histórico grande; pula o chat ativo) | Req: `{"chatId": "5511...@c.us"}` · Res: `{"chatId", "released": boolean, "reason"}` (best-effort, nunca falha a exportação) |
 
 ---
 
@@ -107,6 +110,8 @@ O seu backend (Python Flask/FastAPI, n8n, Node.js) deve responder com HTTP 200 e
 ## 4. Banco de Dados SQLite WASM & Schema
 
 O arquivo `.sqlite` gerado pelo exportador da extensão é um banco SQLite 3 padrão criado em memória via WebAssembly (`sql.js`).
+
+> **Nota (exportação fragmentada)**: a exportação via popup gera **um arquivo por conversa** (`whatsapp-<chat>-<timestamp>.sqlite|.json`), um por vez, dirigida pelo service worker (sobrevive ao fechamento do popup) — para nunca acumular o histórico inteiro em memória (causa raiz de "Código de erro: Out of Memory"). O endpoint da bridge `POST /api/export` ainda entrega um banco único agregado.
 
 ### Schema das Tabelas
 

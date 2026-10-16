@@ -11,7 +11,7 @@ Este repositório possui documentação arquitetural e técnica exaustiva para p
 | Documento | Conteúdo Principal |
 |---|---|
 | **[ARCHITECTURE.md](./ARCHITECTURE.md)** | Topologia do monorepo, separação dos mundos `MAIN` e `ISOLATED` do MV3, fluxo de dados e diagrama de sequência. |
-| **[AGENT_INSTRUCTIONS.md](./AGENT_INSTRUCTIONS.md)** | **Leitura obrigatória para LLMs e Code Agents**: As 6 regras inegociáveis, convenções de código e restrições de build. |
+| **[AGENT_INSTRUCTIONS.md](./AGENT_INSTRUCTIONS.md)** | **Leitura obrigatória para LLMs e Code Agents**: As 10 regras inegociáveis, convenções de código e restrições de build. |
 | **[API_SPECIFICATION.md](./API_SPECIFICATION.md)** | Contratos de dados IPC, payloads de Webhook de saída (Push), Polling de entrada (Pull), endpoints REST e Schema SQLite com a View `v_faq_turnos`. |
 | **[TROUBLESHOOTING.md](./TROUBLESHOOTING.md)** | Catálogo de erros conhecidos, causas raízes solucionadas (erros de Webpack, import em content scripts, 9º dígito) e procedimentos de resolução. |
 
@@ -115,6 +115,7 @@ Gera bancos de dados diretamente na memória do navegador via WebAssembly:
 - **View Automática `v_faq_turnos`**: Junta mensagens citadas (`quoted_msg_id`) gerando pares limpos de Pergunta do Cliente e Resposta do Atendente, ideais para bases de conhecimento e RAG.
 - **Sanitização PII**: Mascara automaticamente CPF, E-mail, Telefone e Cartões de Crédito antes da exportação.
 - **Histórico Integral (IndexedDB)**: A exportação não se limita às mensagens já visíveis na aba — o conteúdo força o WhatsApp Web a carregar o histórico antigo do IndexedDB (`loadEarlierMsgs`), paginando até o fim real de cada conversa, com retries quando o carregamento falha. Exportas grandes demoram mais (está baixando o histórico de verdade). Ver `TROUBLESHOOTING.md` item 12.
+- **Exportação Fragmentada por Conversa**: Cada conversa vira um arquivo próprio (`whatsapp-<chat>-<timestamp>.json|.sqlite`), baixado uma por vez em segundo plano (o loop roda no service worker — pode fechar o popup que a exportação continua). Só uma conversa reside em memória por vez, e as mensagens hidratadas de cada chat são liberadas do store do WhatsApp após a exportação. Contas com histórico de anos não estouram mais a memória (`Código de erro: Out of Memory`). Ver `TROUBLESHOOTING.md` item 13.
 
 ---
 

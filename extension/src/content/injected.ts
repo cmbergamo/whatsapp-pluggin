@@ -153,15 +153,18 @@ type MsgLoadStateLike = {
   noEarlierMsgs?: boolean;
   isLoadingEarlierMsgs?: boolean;
   isLoadingRecentMsgs?: boolean;
+  reset?: () => void;
 };
 
 type MsgLoadCollectionLike = {
   length?: number;
   msgLoadState?: MsgLoadStateLike;
   getModelsArray?: () => unknown[];
+  reset?: () => void;
 };
 
 type ChatModelLike = {
+  active?: boolean;
   msgs?: MsgLoadCollectionLike;
   loadEarlierMsgs?: (...args: unknown[]) => Promise<unknown>;
   loadRecentMsgs?: (...args: unknown[]) => Promise<unknown>;
@@ -332,6 +335,45 @@ async function hydrateEarlierMsgs(
   }
 
   return totalLoaded;
+}
+
+/**
+ * Libera as mensagens hidratadas de UMA conversa do MsgStore após a
+ * exportação. O WhatsApp Web mantém `chat.msgs` em memória por chat e não
+ * descarrega sozinho; exportar várias conversas grandes sem liberar acumula
+ * todo o histórico no renderer e derruba a aba (Out of Memory / página em
+ * branco). Pula o chat ativo (visível) para nunca afetar a UI aberta.
+ *
+ * Segurança: só reseta se nenhuma carga estiver em andamento e o chat não
+ * estiver ativo; o WhatsApp recarrega do IndexedDB quando o usuário abrir
+ * a conversa novamente.
+ */
+function releaseChatMsgs(chatId: string): { released: boolean; reason?: string } {
+  const chat = resolveChatModel(chatId);
+  if (!chat) {
+    return { released: false, reason: 'chat não encontrado no store' };
+  }
+
+  // Nunca mexer na conversa que o usuário está vendo agora.
+  if (chat.active) {
+    return { released: false, reason: 'chat ativo/visível; liberação ignorada' };
+  }
+
+  const state = chat.msgs?.msgLoadState;
+  if (state?.isLoadingEarlierMsgs || state?.isLoadingRecentMsgs) {
+    return { released: false, reason: 'carga de mensagens em andamento; liberação adiada' };
+  }
+
+  try {
+    chat.msgs?.reset?.();
+    // Volta o estado de carga ao inicial para que o WhatsApp reidrata do
+    // IndexedDB sob demanda quando o chat for aberto de novo.
+    state?.reset?.();
+    return { released: true };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { released: false, reason: `falha ao resetar msgs: ${msg}` };
+  }
 }
 
 // Verifica, via Store interno do WhatsApp, se a mensagem de texto recém-enviada
@@ -814,6 +856,25 @@ function boot(): void {
           { chatId: p.chatId, messages, exhausted },
           correlationId
         );
+        break;
+      }
+
+      // Libera as mensagens hidratadas de uma conversa já exportada. Sem
+      // isso, o MsgStore mantém o histórico inteiro de cada chat na memória
+      // do renderer e a aba do WhatsApp estoura (Out of Memory) em contas
+      // com histórico grande. Best-effort: nunca falha a exportação.
+      case 'WPP_RELEASE_CHAT': {
+        const p = payload as { chatId?: string } | undefined;
+        if (!p || !p.chatId) {
+          throw new Error('chatId é obrigatório para liberar mensagens');
+        }
+
+        const result = releaseChatMsgs(p.chatId);
+        if (!result.released) {
+          console.info(`[WA-Bridge-Main] Liberação de ${p.chatId} ignorada: ${result.reason}`);
+        }
+
+        postToIsolated('WPP_RELEASE_CHAT_RESULT', { chatId: p.chatId, ...result }, correlationId);
         break;
       }
 

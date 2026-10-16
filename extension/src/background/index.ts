@@ -64,6 +64,21 @@ async function ensureScriptsInjected(tabId: number): Promise<void> {
   }
 }
 
+// Converte binário em base64 em blocos de 32KB: o loop byte-a-byte com
+// concatenação de string gera um pico de memória proporcional ao tamanho do
+// arquivo (o SQLite de uma conversa grande facilmente passa de 100MB).
+function uint8ToBase64(bytes: Uint8Array): string {
+  const CHUNK_SIZE = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    binary += String.fromCharCode.apply(
+      null,
+      bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length)) as unknown as number[]
+    );
+  }
+  return btoa(binary);
+}
+
 // Envia comando para a aba do WhatsApp Web (sem nunca recarregar a página)
 async function sendToWhatsAppTab<T = unknown>(type: string, payload?: unknown): Promise<T> {
   let tabId = activeWhatsAppTabId;
@@ -177,14 +192,9 @@ const bridgeHandlers: BridgeHandlers = {
     const dataset = await exporter.fetchAllData(filter);
     if (optionsRaw.format === 'sqlite') {
       const binary = await exporter.generateSqliteDatabase(dataset.chats, dataset.messages);
-      let binaryStr = '';
-      const len = binary.byteLength;
-      for (let i = 0; i < len; i++) {
-        binaryStr += String.fromCharCode(binary[i]);
-      }
       return {
         format: 'sqlite',
-        base64: btoa(binaryStr),
+        base64: uint8ToBase64(binary),
         totalChats: dataset.chats.length,
         totalMessages: dataset.messages.length
       };
@@ -328,35 +338,50 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
       return false;
     }
 
-    case 'POPUP_TRIGGER_EXPORT': {
-      const filter = (payload && typeof payload === 'object' ? payload : {}) as ExportFilterOptions & { format: 'json' | 'sqlite' };
-      
+    // Exportação fragmentada dirigida pelo SERVICE WORKER: o popup apenas
+    // dispara (POPUP_EXPORT_START) e acompanha o progresso. O loop inteiro
+    // roda no background com downloads via chrome.downloads (permissão
+    // "downloads"), então: (a) não há prompt de "múltiplos downloads" que
+    // roube o foco, e (b) fechar o popup não aborta a exportação.
+    case 'POPUP_EXPORT_START': {
+      const req = (payload && typeof payload === 'object' ? payload : {}) as
+        ExportFilterOptions & { format: 'json' | 'sqlite' };
+
+      if (exportRunState.running) {
+        sendResponse({ success: false, error: 'Uma exportação já está em andamento.' });
+        return false;
+      }
+
+      const format: 'json' | 'sqlite' = req.format === 'sqlite' ? 'sqlite' : 'json';
+      const filter: ExportFilterOptions = {
+        scope: req.scope || 'all',
+        sanitizePii: req.sanitizePii ?? true,
+        includeQuotedFaq: req.includeQuotedFaq ?? true,
+        startDate: req.startDate,
+        endDate: req.endDate
+      };
+
       (async () => {
         try {
-          const dataset = await exporter.fetchAllData(filter, (progress) => {
-            chrome.runtime.sendMessage({ type: 'EXPORT_PROGRESS', payload: progress }).catch(() => {});
-          });
-
-          if (filter.format === 'sqlite') {
-            const binary = await exporter.generateSqliteDatabase(dataset.chats, dataset.messages);
-            let binaryStr = '';
-            const len = binary.byteLength;
-            for (let i = 0; i < len; i++) {
-              binaryStr += String.fromCharCode(binary[i]);
-            }
-            sendResponse({
-              success: true,
-              data: {
-                format: 'sqlite',
-                base64: btoa(binaryStr),
-                totalChats: dataset.chats.length,
-                totalMessages: dataset.messages.length
-              }
-            });
-          } else {
-            const jsonData = exporter.generateJsonDataset(dataset.chats, dataset.messages, filter);
-            sendResponse({ success: true, data: { format: 'json', json: jsonData } });
+          const chats = await exporter.listTargetChats(filter);
+          if (chats.length === 0) {
+            sendResponse({ success: false, error: 'Nenhuma conversa encontrada para o escopo selecionado.' });
+            return;
           }
+
+          exportRunState = {
+            running: true,
+            format,
+            totalChats: chats.length,
+            processedChats: 0,
+            exportedFiles: 0,
+            failures: [],
+            currentChatName: 'Iniciando exportação...',
+            percent: 0
+          };
+          sendResponse({ success: true, data: { totalChats: chats.length } });
+
+          void runPerChatExport(chats, format, filter);
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
           sendResponse({ success: false, error: msg });
@@ -366,9 +391,135 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
       return true;
     }
 
+    // Estado atual da exportação em andamento (popup pode reabrir no meio
+    // e readaptar a UI sem reiniciar o loop).
+    case 'POPUP_EXPORT_STATUS': {
+      sendResponse({ success: true, data: exportRunState });
+      return false;
+    }
+
     default:
       break;
   }
 
   return false;
 });
+
+// ---------------------------------------------------------------------------
+// Exportação fragmentada por chat (service worker)
+// ---------------------------------------------------------------------------
+
+interface ExportRunState {
+  running: boolean;
+  format: 'json' | 'sqlite';
+  totalChats: number;
+  processedChats: number;
+  exportedFiles: number;
+  failures: string[];
+  currentChatName: string;
+  percent: number;
+}
+
+let exportRunState: ExportRunState = {
+  running: false,
+  format: 'json',
+  totalChats: 0,
+  processedChats: 0,
+  exportedFiles: 0,
+  failures: [],
+  currentChatName: '',
+  percent: 0
+};
+
+// Remove caracteres inválidos para nome de arquivo (Windows incluído)
+function sanitizeExportFileName(name: string): string {
+  const cleaned = name
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+  return cleaned || 'conversa';
+}
+
+function broadcastExportProgress(done = false): void {
+  chrome.runtime.sendMessage({
+    type: 'EXPORT_PROGRESS',
+    payload: { ...exportRunState, done }
+  }).catch(() => {
+    // Popup fechado: exportação segue mesmo assim.
+  });
+}
+
+/**
+ * Exporta UMA conversa por vez: busca o histórico paginado, gera o arquivo,
+ * baixa imediatamente via chrome.downloads e descarta tudo antes da próxima.
+ * Só uma conversa reside em memória por vez (evita Out of Memory) e o loop
+ * sobrevive ao fechamento do popup.
+ */
+async function runPerChatExport(
+  chats: ChatSummary[],
+  format: 'json' | 'sqlite',
+  filter: ExportFilterOptions
+): Promise<void> {
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const totalChats = chats.length;
+
+  try {
+    for (let i = 0; i < totalChats; i++) {
+      const chat = chats[i];
+      const chatLabel = chat.name || chat.id;
+
+      exportRunState.processedChats = i + 1;
+      exportRunState.currentChatName = `Exportando ${i + 1}/${totalChats}: ${chatLabel}`;
+      exportRunState.percent = Math.floor((i / totalChats) * 95);
+      broadcastExportProgress();
+
+      try {
+        const messages = await exporter.fetchChatMessages(chat, filter);
+
+        // Libera as mensagens hidratadas desta conversa no renderer do
+        // WhatsApp (fire-and-forget): sem isso, o histórico de cada chat
+        // exportado fica retido no MsgStore e a aba estoura memória.
+        void sendToWhatsAppTab('WPP_RELEASE_CHAT', { chatId: chat.id }).catch(() => {});
+
+        const fileBase = `whatsapp-${sanitizeExportFileName(chatLabel)}-${timestamp}`;
+
+        if (format === 'sqlite') {
+          const binary = await exporter.generateSqliteDatabase([chat], messages);
+          // data: URL (não blob:) porque URL.createObjectURL não existe em
+          // service worker; chrome.downloads aceita data URLs.
+          const dataUrl = `data:application/octet-stream;base64,${uint8ToBase64(binary)}`;
+          await chrome.downloads.download({ url: dataUrl, filename: `${fileBase}.sqlite`, saveAs: false });
+        } else {
+          const json = exporter.generateJsonDataset([chat], messages, filter);
+          const bytes = new TextEncoder().encode(JSON.stringify(json, null, 2));
+          const dataUrl = `data:application/json;base64,${uint8ToBase64(bytes)}`;
+          await chrome.downloads.download({ url: dataUrl, filename: `${fileBase}.json`, saveAs: false });
+        }
+
+        exportRunState.exportedFiles += 1;
+      } catch (err: unknown) {
+        // Uma conversa que falha não aborta a exportação: registra e segue.
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[Background] Exportação falhou para ${chatLabel}:`, msg);
+        exportRunState.failures.push(`${chatLabel}: ${msg}`);
+      }
+    }
+
+    exportRunState.running = false;
+    exportRunState.percent = 100;
+    exportRunState.currentChatName =
+      exportRunState.failures.length > 0
+        ? `Concluído com falhas: ${exportRunState.exportedFiles} arquivo(s), ${exportRunState.failures.length} conversa(s) com erro.`
+        : `Concluído! ${exportRunState.exportedFiles} arquivo(s) baixado(s) (um por conversa).`;
+    broadcastExportProgress(true);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('[Background] Exportação abortada:', msg);
+    exportRunState.running = false;
+    exportRunState.failures.push(`Erro inesperado: ${msg}`);
+    exportRunState.percent = 100;
+    exportRunState.currentChatName = `Exportação abortada: ${msg}`;
+    broadcastExportProgress(true);
+  }
+}
