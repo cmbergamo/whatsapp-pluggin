@@ -134,8 +134,13 @@ const exporter = new DatasetExporter({
     return res.chats || [];
   },
   getMessages: async (chatId: string, count: number, before?: string) => {
-    const res = await sendToWhatsAppTab<{ messages: InboundMessageEvent[] }>('WPP_GET_MESSAGES', { chatId, count, before });
-    return res.messages || [];
+    const res = await sendToWhatsAppTab<{
+      messages: InboundMessageEvent[];
+      exhausted?: boolean;
+    }>('WPP_GET_MESSAGES', { chatId, count, before });
+    // `exhausted` preservado (undefined/false/true): o exporter só tenta
+    // repetir a página quando o WhatsApp afirma que ainda há histórico.
+    return { messages: res.messages || [], exhausted: res.exhausted };
   }
 });
 

@@ -254,9 +254,108 @@ async function testPaginationStallGuard() {
   console.log(`✓ Paginação estagnada encerrou em ${calls} chamadas sem duplicar mensagens`);
 }
 
+async function testPartialPageContinuation() {
+  console.log('\n[Teste 5] Página parcial com histórico restante: retry recupera tudo...');
+
+  const { DatasetExporter } = await import('../src/background/exporter.ts');
+
+  const chat = {
+    id: '5511888887777@c.us',
+    name: 'Histórico Longo',
+    isGroup: false,
+    unreadCount: 0,
+    timestamp: 1710003000
+  };
+
+  const TOTAL = 260;
+  const allMessages = [];
+  for (let i = TOTAL; i >= 1; i--) {
+    allMessages.push({
+      n: i,
+      id: `true_${chat.id}_${i}@false`,
+      chatId: chat.id,
+      from: chat.id,
+      to: 'me',
+      body: `Mensagem ${i}`,
+      type: 'chat',
+      timestamp: 1710000000 + i,
+      datetime: new Date((1710000000 + i) * 1000).toISOString(),
+      fromMe: false,
+      isGroup: false,
+      hasMedia: false
+    });
+  }
+
+  // Store em memória só tem as 160 mais recentes (101..260) e a
+  // hidratação do store (loadEarlierMsgs) falha nas 2 primeiras tentativas,
+  // como acontece quando o WhatsApp Web não consegue puxar do IndexedDB.
+  let storeFrom = 101;
+  let hydrationFailures = 0;
+  let calls = 0;
+
+  const exporter = new DatasetExporter({
+    getChats: async () => [chat],
+    getMessages: async (_chatId, count, before) => {
+      calls++;
+      const inStore = () => allMessages.filter((m) => m.n >= storeFrom);
+
+      if (!before) {
+        return { messages: inStore().slice(0, count), exhausted: false };
+      }
+
+      const list = inStore();
+      const idx = list.findIndex((m) => m.id === before);
+      if (idx === -1) return { messages: [], exhausted: true };
+
+      let page = list.slice(idx, idx + count);
+      if (page.length >= count) return { messages: page, exhausted: false };
+
+      // Falta material no store antes da âncora.
+      if (storeFrom > 1) {
+        if (hydrationFailures < 2) {
+          hydrationFailures += 1;
+          // Hidratação falhou: página parcial avisando que há mais histórico.
+          return { messages: page, exhausted: false };
+        }
+        // Hidratação funcionou: store cresce em direção ao início da conversa.
+        storeFrom = Math.max(1, storeFrom - 60);
+        const grown = inStore();
+        const grownIdx = grown.findIndex((m) => m.id === before);
+        page = grown.slice(grownIdx, grownIdx + count);
+      }
+
+      // Tudo já carregado e mesmo assim incompleto -> fim real da conversa.
+      return { messages: page, exhausted: storeFrom === 1 && page.length < count };
+    }
+  });
+
+  const { messages } = await exporter.fetchAllData({
+    scope: 'all',
+    sanitizePii: false,
+    includeQuotedFaq: false
+  });
+
+  const uniqueIds = new Set(messages.map((m) => m.id));
+  assert.strictEqual(
+    messages.length,
+    TOTAL,
+    `Esperava as ${TOTAL} mensagens do histórico completo, obtive ${messages.length}`
+  );
+  assert.strictEqual(uniqueIds.size, TOTAL, 'Sem duplicatas durante os retries');
+  assert.ok(calls >= 6, `Paginação deveria ter avançado com retries (>=6 chamadas), houve ${calls}`);
+  assert.strictEqual(
+    messages[0].body,
+    'Mensagem 1',
+    'A mensagem mais antiga (Mensagem 1) deve ter sido recuperada'
+  );
+
+  console.log(`✓ Histórico completo recuperado (${messages.length}/${TOTAL} msgs em ${calls} chamadas, ${hydrationFailures} falhas de hidratação contornadas)`);
+}
+
 testSqliteGeneration()
   .then(() => testPaginationDedup())
   .then(() => testPaginationStallGuard())
+  .then(() => testPartialPageContinuation())
   .then(() => {
     console.log('\n🎉 TODOS OS TESTES DO EXPORTER PASSARAM COM SUCESSO!\n');
   })

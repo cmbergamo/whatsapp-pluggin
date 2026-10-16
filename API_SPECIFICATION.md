@@ -24,6 +24,7 @@ export interface MessageProtocol<T = unknown> {
 |---|---|---|---|---|
 | `WPP_GET_STATUS` | Background / Popup | Content Scripts | Consulta estado de prontidão e login | `{}` |
 | `WPP_OPEN_CHAT` | Isolated | Injected (MAIN) | Abre/cria a conversa na tela sem reload | `{"to": "5511999998888"}` |
+| `WPP_GET_MESSAGES` | Background | Injected (MAIN) | Página de mensagens (paginação da exportação); hidrata histórico antigo do IndexedDB antes de responder | Req: `{"chatId": "5511...@c.us", "count": 100, "before": "<id âncora>"}` · Res: `{"chatId", "messages": InboundMessageEvent[], "exhausted": boolean}` (`exhausted=true` = WhatsApp confirmou fim do histórico; `false` = ainda há, mas a hidratação falhou → o exporter tenta de novo). Timeout dedicado: 120s |
 | `WPP_SEND_TEXT` | Background | Isolated | Envia mensagem de texto | `{"to": "5511...", "content": "Olá", "simulateTyping": true}` |
 | `WPP_NEW_MESSAGE` | Injected (MAIN) | Background | Notificação de nova mensagem recebida | `InboundMessageEvent` (ver abaixo) |
 | `POPUP_DIRECT_SEND` | Popup | Background | Disparo manual imediato | `{"to": "55...", "message": "Texto", "priority": "high"}` |

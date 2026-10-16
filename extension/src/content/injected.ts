@@ -133,6 +133,7 @@ type WppChatModule = {
   find?: WppCallable;
   openChatBottom?: WppCallable;
   getMessages?: (chatId: string, opts?: Record<string, unknown>) => Promise<unknown>;
+  get?: (chatId: string) => ChatModelLike | undefined;
   markIsComposing?: WppCallable;
   list?: WppCallable;
   [key: string]: unknown;
@@ -145,8 +146,34 @@ type WppLoaderFlags = {
   onReady?: (listener: () => void, delay?: number) => void;
 };
 
+// Tipos mínimos para acessar o ChatModel do WhatsApp Web e forçar o
+// carregamento de histórico antigo (mensagens já persistidas no IndexedDB,
+// mas ainda não presentes no MsgStore em memória).
+type MsgLoadStateLike = {
+  noEarlierMsgs?: boolean;
+  isLoadingEarlierMsgs?: boolean;
+  isLoadingRecentMsgs?: boolean;
+};
+
+type MsgLoadCollectionLike = {
+  length?: number;
+  msgLoadState?: MsgLoadStateLike;
+  getModelsArray?: () => unknown[];
+};
+
+type ChatModelLike = {
+  msgs?: MsgLoadCollectionLike;
+  loadEarlierMsgs?: (...args: unknown[]) => Promise<unknown>;
+  loadRecentMsgs?: (...args: unknown[]) => Promise<unknown>;
+};
+
+type WppChatStoreLike = {
+  get?: (chatId: string) => ChatModelLike | undefined;
+};
+
 type WppBridge = {
   chat?: WppChatModule;
+  whatsapp?: { ChatStore?: WppChatStoreLike; [key: string]: unknown };
   conn?: { isRegistered?: () => boolean; getMyUserId?: () => string | null };
   loader?: WppLoaderFlags;
   webpack?: WppLoaderFlags;
@@ -195,6 +222,116 @@ function getWppDiagnostics(): string {
   const fnState = chat ? typeof chat.sendTextMessage : 'n/a';
   const wp = `isInjected=${String(flags.isInjected)}, isReady=${String(flags.isReady)}, isFullReady=${String(flags.isFullReady)}`;
   return `window.WPP=presente, WPP.chat=${chatState}, sendTextMessage=${fnState}, loader(${wp}), wa-js ${wpp.version ?? '?'} (suporta WhatsApp Web ${wpp.supportedWhatsappWeb ?? '?'})`;
+}
+
+// ---------------------------------------------------------------------------
+// Hidratação de histórico antigo
+// ---------------------------------------------------------------------------
+// O WhatsApp Web só mantém em memória (MsgStore) as mensagens que já foram
+// carregadas na aba; o restante do histórico vive no IndexedDB da página.
+// `WPP.chat.getMessages(direction:'before')` lê do store em memória e, sem
+// hidratação, a paginação termina cedo (só as mensagens já visíveis).
+// Replicamos aqui o que o whatsapp-web.js faz: chamar
+// `loadEarlierMsgs({ chat })` do ChatModel até não haver mais o que carregar
+// (chat.msgs.msgLoadState.noEarlierMsgs) ou até parar de crescer.
+
+/** Resolve o ChatModel (modelo interno do WhatsApp Web) pelo chatId. */
+function resolveChatModel(chatId: string): ChatModelLike | undefined {
+  const wpp = resolveWpp();
+  try {
+    const fromModule = wpp?.chat?.get?.(chatId);
+    if (fromModule) return fromModule;
+  } catch {
+    /* segue para o fallback */
+  }
+  try {
+    return wpp?.whatsapp?.ChatStore?.get?.(chatId);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Quantas mensagens o MsgStore do chat tem em memória. */
+function countLoadedMsgs(chat: ChatModelLike): number {
+  const msgs = chat.msgs;
+  if (!msgs) return 0;
+  if (typeof msgs.getModelsArray === 'function') {
+    try {
+      return msgs.getModelsArray().length;
+    } catch {
+      /* cai para length */
+    }
+  }
+  return typeof msgs.length === 'number' ? msgs.length : 0;
+}
+
+/**
+ * Carrega lotes do IndexedDB do WhatsApp para o MsgStore do chat.
+ * Retorna o total de mensagens novas carregadas nesta chamada.
+ * Não lança: falhas de API/rede encerram a rodada sem derrubar a exportação.
+ * Limitada por rodadas E por prazo (`deadlineMs`): chat pesado devolve o que
+ * já tem e o exporter tenta de novo (retry), em vez de estourar o timeout.
+ */
+async function hydrateEarlierMsgs(
+  chatId: string,
+  maxRounds = 12,
+  deadlineMs = 8000
+): Promise<number> {
+  const chat = resolveChatModel(chatId);
+  if (!chat) return 0;
+
+  const startedAt = Date.now();
+  let totalLoaded = 0;
+
+  for (let round = 0; round < maxRounds; round++) {
+    if (Date.now() - startedAt > deadlineMs) {
+      console.info(
+        `[WA-Bridge-Main] Hidratação de ${chatId} encerrada por prazo após ${totalLoaded} mensagens.`
+      );
+      break;
+    }
+    const state = chat.msgs?.msgLoadState;
+    if (state?.noEarlierMsgs) break; // não há mais histórico disponível
+    if (state?.isLoadingEarlierMsgs) {
+      await new Promise((r) => setTimeout(r, 120));
+      continue; // outro load em andamento: só espera e reavalia
+    }
+
+    const before = countLoadedMsgs(chat);
+    if (before === 0 && typeof chat.loadRecentMsgs === 'function') {
+      // Conversa nunca aberta: o store está vazio e loadEarlierMsgs não
+      // encontra "anteriores". Carrega primeiro as mensagens recentes.
+      try {
+        await chat.loadRecentMsgs();
+      } catch (err) {
+        console.warn('[WA-Bridge-Main] loadRecentMsgs falhou:', err);
+      }
+      const nowRecent = countLoadedMsgs(chat);
+      if (nowRecent > 0) {
+        totalLoaded += nowRecent - before;
+        continue;
+      }
+    }
+
+    if (typeof chat.loadEarlierMsgs !== 'function') {
+      console.warn('[WA-Bridge-Main] ChatModel.loadEarlierMsgs indisponível');
+      break;
+    }
+
+    try {
+      await chat.loadEarlierMsgs();
+    } catch (err) {
+      // WA atualizou a API interna (ex.: waitForChatLoading em undefined)
+      console.warn('[WA-Bridge-Main] loadEarlierMsgs falhou:', err);
+      break;
+    }
+
+    const after = countLoadedMsgs(chat);
+    if (after <= before) break; // sem progresso -> fim do histórico
+    totalLoaded += after - before;
+  }
+
+  return totalLoaded;
 }
 
 // Verifica, via Store interno do WhatsApp, se a mensagem de texto recém-enviada
@@ -632,17 +769,51 @@ function boot(): void {
         }
         const count = Math.min(200, Math.max(1, Number(p.count) || 50));
         const chat = getWppChat();
-        if (typeof chat?.getMessages !== 'function') {
+        const getMessagesFn = chat?.getMessages?.bind(chat);
+        if (typeof getMessagesFn !== 'function') {
           throw new Error(`WPP.chat.getMessages indisponível (${getWppDiagnostics()})`);
         }
-        const rawMsgs: unknown = await chat.getMessages(p.chatId, {
-          count,
-          direction: 'before',
-          id: p.before
-        });
+
+        const fetchPage = async (): Promise<unknown> =>
+          getMessagesFn(p.chatId, {
+            count,
+            direction: 'before',
+            id: p.before
+          });
+
+        const pageLen = (v: unknown): number => (Array.isArray(v) ? v.length : 0);
+
+        let rawMsgs: unknown = await fetchPage();
+
+        // A página veiu vazia/parcial porque o MsgStore não tem mensagens
+        // suficientes antes da âncora. Força o WhatsApp a carregar mais do
+        // IndexedDB (histórico antigo) e tenta de novo, até completar a
+        // página ou esgotar o histórico da conversa. Limitado por prazo
+        // (60s) para não estourar o timeout de 120s da chamada: se não
+        // der tempo, devolve o que tem e o exporter tenta novamente.
+        const hydrationDeadline = Date.now() + 60000;
+        let rounds = 0;
+        while (pageLen(rawMsgs) < count && rounds < 6 && Date.now() < hydrationDeadline) {
+          rounds += 1;
+          const hydrated = await hydrateEarlierMsgs(p.chatId);
+          if (hydrated <= 0) break; // sem histórico restante ou API indisponível
+          rawMsgs = await fetchPage();
+        }
 
         const messages = (Array.isArray(rawMsgs) ? rawMsgs : []).map(sanitizeMessage);
-        postToIsolated('WPP_GET_MESSAGES_RESULT', { chatId: p.chatId, messages }, correlationId);
+
+        // Estado do fim de histórico: o WhatsApp marca
+        // `msgLoadState.noEarlierMsgs` quando não sobra nada antigo para
+        // carregar. O exporter usa isso para diferenciar "conversa esgotada"
+        // de "hidratação falhou" e decidir se tenta de novo.
+        const hydratedChat = resolveChatModel(p.chatId);
+        const exhausted = Boolean(hydratedChat?.msgs?.msgLoadState?.noEarlierMsgs);
+
+        postToIsolated(
+          'WPP_GET_MESSAGES_RESULT',
+          { chatId: p.chatId, messages, exhausted },
+          correlationId
+        );
         break;
       }
 

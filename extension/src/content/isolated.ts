@@ -208,7 +208,10 @@ if (!alreadyLoaded) {
 
   // Comandos de Leitura (chats e mensagens para exportação)
   if (type.startsWith('WPP_')) {
-    sendToMain(type, payload)
+    // Busca de mensagens pode hidratar histórico antigo (vários lotes do
+    // IndexedDB) antes de responder; o timeout padrão de 30s ficaria curto.
+    const timeoutMs = type === 'WPP_GET_MESSAGES' ? 120000 : 30000;
+    sendToMain(type, payload, timeoutMs)
       .then((data) => sendResponse({ success: true, data }))
       .catch((err: unknown) => {
         const errorMsg = err instanceof Error ? err.message : String(err);

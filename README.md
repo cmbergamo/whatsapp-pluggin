@@ -114,6 +114,7 @@ Gera bancos de dados diretamente na memória do navegador via WebAssembly:
 - **Tabelas**: `chats`, `messages` com índices otimizados.
 - **View Automática `v_faq_turnos`**: Junta mensagens citadas (`quoted_msg_id`) gerando pares limpos de Pergunta do Cliente e Resposta do Atendente, ideais para bases de conhecimento e RAG.
 - **Sanitização PII**: Mascara automaticamente CPF, E-mail, Telefone e Cartões de Crédito antes da exportação.
+- **Histórico Integral (IndexedDB)**: A exportação não se limita às mensagens já visíveis na aba — o conteúdo força o WhatsApp Web a carregar o histórico antigo do IndexedDB (`loadEarlierMsgs`), paginando até o fim real de cada conversa, com retries quando o carregamento falha. Exportas grandes demoram mais (está baixando o histórico de verdade). Ver `TROUBLESHOOTING.md` item 12.
 
 ---
 

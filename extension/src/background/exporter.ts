@@ -30,9 +30,25 @@ export interface JsonDatasetOutput {
 
 export type ProgressCallback = (progress: ExportProgress) => void;
 
+/** Página devolvida pelo content script na paginação de mensagens. */
+export interface ExporterMessagesPage {
+  messages: InboundMessageEvent[];
+  /**
+   * true quando o WhatsApp Web confirmou que não há mais histórico antigo
+   * (`chat.msgs.msgLoadState.noEarlierMsgs`). Permite distinguir "fim real da
+   * conversa" de "falha temporária na hidratação do store": sem isso ou
+   * perde-se mensagens (corte cedo) ou refaz-se chamadas sem necessidade.
+   */
+  exhausted?: boolean;
+}
+
 export interface ExporterDataProvider {
   getChats: () => Promise<ChatSummary[]>;
-  getMessages: (chatId: string, count: number, before?: string) => Promise<InboundMessageEvent[]>;
+  getMessages: (
+    chatId: string,
+    count: number,
+    before?: string
+  ) => Promise<ExporterMessagesPage | InboundMessageEvent[]>;
 }
 
 export class DatasetExporter {
@@ -40,6 +56,11 @@ export class DatasetExporter {
 
   constructor(dataProvider: ExporterDataProvider) {
     this.dataProvider = dataProvider;
+  }
+
+  /** Espera entre tentativas de paginação quando o store vem incompleto. */
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   public sanitizeText(text: string): string {
@@ -137,14 +158,37 @@ export class DatasetExporter {
       }
 
       try {
-        // Busca paginada por lotes de 100 mensagens para cada chat
-        let fetchedInChat = 0;
+        // Busca paginada por lotes de 100 mensagens até esgotar o histórico
+        // disponível no navegador (IndexedDB do WhatsApp Web). Sem teto fixo:
+        // a paginação só para quando o provider não devolve mais mensagens ou
+        // quando a âncora deixa de avançar (guards logo abaixo).
         let lastMessageId: string | undefined;
-        const maxPerChat = 500; // Limite de segurança por conversa na exportação padrão
+        // Guarda de segurança apenas contra bug de loop (100k páginas de 100
+        // = 10M de mensagens numa única conversa; inatingível em uso real).
+        let pagesFetched = 0;
+        // Tentativas extras quando o store veio incompleto mas o WhatsApp
+        // confirmou que ainda há histórico (falha temporária de hidratação).
+        let hydrationRetries = 0;
 
-        while (fetchedInChat < maxPerChat) {
-          const batch = await this.dataProvider.getMessages(chat.id, 100, lastMessageId);
-          if (!batch || batch.length === 0) {
+        for (;;) {
+          const page = await this.dataProvider.getMessages(chat.id, 100, lastMessageId);
+          const batch = Array.isArray(page) ? page : (page?.messages ?? []);
+          // undefined = provider legado que não informa o estado; nesse caso
+          // mantém o comportamento antigo (encerra sem novas tentativas).
+          const exhausted = Array.isArray(page) ? undefined : page?.exhausted;
+          const canRetry = exhausted === false;
+
+          if (batch.length === 0) {
+            if (!canRetry || hydrationRetries >= 3) {
+              break;
+            }
+            hydrationRetries += 1;
+            await this.sleep(1500);
+            continue;
+          }
+          pagesFetched += 1;
+          if (pagesFetched > 100000) {
+            console.warn(`[Exporter] Guarda de segurança atingida em ${chatName} (${pagesFetched} páginas).`);
             break;
           }
 
@@ -166,19 +210,49 @@ export class DatasetExporter {
             collectedMessages.push(this.sanitizeEvent(rawMsg, options.sanitizePii));
           }
 
-          fetchedInChat += batch.length;
+          // Progresso por lote: em conversas com histórico de anos a barra
+          // não pode ficar parada no % do chat enquanto lotes chegam.
+          if (onProgress) {
+            onProgress({
+              phase: 'fetching_messages',
+              totalChats,
+              processedChats: i + 1,
+              totalMessages: collectedMessages.length,
+              currentChatName: `${chatName} (${collectedMessages.length.toLocaleString('pt-BR')} mensagens)`,
+              percent: Math.floor(((i + 1) / totalChats) * 85)
+            });
+          }
 
-          const nextAnchor = batch[batch.length - 1]?.id ?? '';
-          // Sem âncora nova (mensagem sem id ou página repetida pelo provider):
-          // não há como avançar — encerra em vez de rebuscar a mesma página.
-          if (!nextAnchor || nextAnchor === lastMessageId) {
+          // Com direction: 'before' o batch vem em ordem decrescente e o
+          // último elemento é o mais antigo. Ao cruzar o limite inferior da
+          // faixa de datas, todas as páginas seguintes são ainda mais antigas
+          // — encerra a conversa sem varrer anos inteiros sem necessidade.
+          const oldestInBatch = batch[batch.length - 1];
+          if (oldestInBatch && oldestInBatch.timestamp < startTimestamp) {
             break;
           }
+
+          const nextAnchor = oldestInBatch?.id ?? '';
+          // Sem âncora nova (mensagem sem id ou página repetida pelo provider):
+          // não há como avançar. Se o WhatsApp ainda informa que há histórico
+          // (`exhausted === false`), a âncora parou por falha temporária na
+          // hidratação do store — tenta de novo antes de desistir.
+          if (!nextAnchor || nextAnchor === lastMessageId) {
+            if (!canRetry || hydrationRetries >= 3) {
+              break;
+            }
+            hydrationRetries += 1;
+            await this.sleep(1500);
+            continue;
+          }
+          hydrationRetries = 0;
           lastMessageId = nextAnchor;
 
-          if (batch.length < 100) {
-            break;
-          }
+          // NOTA: página parcial NÃO encerra a conversa. O injected tenta
+          // hidratar o MsgStore (loadEarlierMsgs) antes de responder, mas essa
+          // hidratação pode falhar por rede/API sem que o histórico esteja
+          // esgotado. Cortar aqui perderia mensagens antigas em silêncio.
+          // O fim real aparece como página vazia ou âncora estagnada acima.
         }
       } catch (err: unknown) {
         const errorMsg = err instanceof Error ? err.message : String(err);

@@ -162,6 +162,24 @@ Este guia reúne o histórico completo de erros encontrados durante o desenvolvi
 
 ---
 
+### 12. Exportação Só Com o Histórico Recente (MsgStore Não Hidratado)
+
+- **Sintoma**: ao exportar conversas (JSON/SQLite), vinham apenas as mensagens mais recentes — as que já estavam carregadas/roladas na aba — e o histórico de dias/anos anteriores ficava de fora, sem erro aparente.
+- **Causa Raiz**:
+  - `WPP.chat.getMessages(chatId, { count, direction: 'before' })` lê do **MsgStore em memória** da aba (`chat.msgs`), não do histórico completo.
+  - O WhatsApp Web só carrega mensagens sob demanda: o resto vive no IndexedDB da página e só entra no store quando o usuário rola a conversa (ou o fluxo interno chama `ChatModel.loadEarlierMsgs()`).
+  - O `getMessages` do `@wppconnect/wa-js` **não** dispara esse carregamento: sem hidratação, o loop de paginação recebia página vazia/parcial e encerrava com apenas o que já estava em memória.
+- **Solução Aplicada** (arquivos: `extension/src/content/injected.ts`, `extension/src/content/isolated.ts`, `extension/src/background/exporter.ts`, `extension/src/background/index.ts`, `extension/test/exporter.test.mjs`):
+  - Hidratação no handler `WPP_GET_MESSAGES`: enquanto a página vier vazia/parcial, chama `chat.loadEarlierMsgs()` (e `loadRecentMsgs()` quando o store está vazio — conversa nunca aberta) até completar o `count`, esgotar o histórico ou estourar o prazo (12 rodadas/8s por hidratação; 60s por chamada).
+  - A resposta passa a incluir `exhausted` (derivado de `chat.msgs.msgLoadState.noEarlierMsgs`): o exporter distingue "conversa esgotada" de "hidratação falhou" e **tenta de novo** (até 3 retries com 1.5s) em vez de cortar em silêncio.
+  - `batch.length < 100` deixou de encerrar a conversa — página parcial não é prova de fim de histórico.
+  - Timeout do `sendToMain('WPP_GET_MESSAGES')`: 30s → 120s (a hidratação pode demorar).
+  - Guarda de segurança de 100k páginas por conversa e progresso por lote (a barra não fica parada em chats gigantes).
+- **Verificação**: `node extension/test/exporter.test.mjs` (5 testes; Teste 5 = 2 falhas de hidratação contornadas, 260/260) ✓; `npx tsc --noEmit -p extension/tsconfig.json` ✓; `npm run build:extension` + checagem Regra 1 (IIFE sem `import`) ✓; `npm test` → exit 0 ✓.
+- **Lição**: "histórico no browser" ≠ "histórico em memória". Exportar tudo exige forçar a hidratação do store; como `loadEarlierMsgs` é uma API interna instável (wwebjs #3915 — não distingue fim de histórico de erro de rede; #201706 — `waitForChatLoading` em `undefined`), trate falha como "ainda pode haver histórico" com retry, nunca como fim.
+
+---
+
 ## 🩺 Checklist Rápido de Diagnóstico para o Desenvolvedor
 
 Se algo não estiver funcionando:
