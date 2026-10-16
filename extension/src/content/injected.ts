@@ -1,0 +1,660 @@
+// O build do wa-js (webpack IIFE) popula `self.WPP` global e NÃO preenche
+// module.exports — por isso este import é apenas de side effect (executa o boot
+// do wa-js) e TODO acesso ao namespace passa por resolveWpp()/window.WPP.
+import '@wppconnect/wa-js';
+import type { InboundMessageEvent, ChatSummary, MessageProtocol } from '../types';
+
+// Guarda de unicidade: evita que o background re-injete e duplique listeners
+declare global {
+  interface Window {
+    __WA_BRIDGE_MAIN_LOADED__?: boolean;
+    /** Namespace global publicado pelo wa-js (build webpack IIFE define self.WPP) */
+    WPP?: WppBridge;
+  }
+}
+
+if (window.__WA_BRIDGE_MAIN_LOADED__) {
+  console.warn('[WA-Bridge-Main] Já inicializado; abortando re-injeção.');
+} else {
+  window.__WA_BRIDGE_MAIN_LOADED__ = true;
+  boot();
+}
+
+console.log('[WA-Bridge-Main] Content script injected in MAIN world.');
+
+interface SendTextPayload {
+  to: string;
+  content: string;
+  options?: Record<string, unknown>;
+}
+
+interface SimulateTypingPayload {
+  to: string;
+  durationMs?: number;
+}
+
+interface GetMessagesPayload {
+  chatId: string;
+  count?: number;
+  before?: string;
+}
+
+function formatDestination(to: string): string {
+  let clean = to.replace(/[^\d@a-zA-Z._-]/g, '');
+  if (clean.includes('@c.us') || clean.includes('@g.us') || clean.includes('@newsletter')) {
+    return clean;
+  }
+  if ((clean.length === 10 || clean.length === 11) && !clean.startsWith('55')) {
+    clean = `55${clean}`;
+  }
+  return `${clean}@c.us`;
+}
+
+// Gera variações inteligentes para números brasileiros com/sem nono dígito
+function getDestinationVariants(to: string): string[] {
+  const digits = to.replace(/[^\d]/g, '');
+  const variants = new Set<string>();
+
+  // 1. Número original
+  variants.add(formatDestination(digits));
+
+  // 2. Se começa com 55
+  if (digits.startsWith('55')) {
+    // 55 + DDD (2) + 9 dígitos (13 total) -> variante com 8 dígitos (12 total)
+    if (digits.length === 13) {
+      const ddd = digits.slice(2, 4);
+      const rest = digits.slice(5); // pula o 9 inicial
+      variants.add(formatDestination(`55${ddd}${rest}`));
+    }
+    // 55 + DDD (2) + 8 dígitos (12 total) -> variante com 9 dígitos (13 total)
+    else if (digits.length === 12) {
+      const ddd = digits.slice(2, 4);
+      const rest = digits.slice(4);
+      variants.add(formatDestination(`55${ddd}9${rest}`));
+    }
+  } else {
+    // Sem 55: 11 dígitos (DDD + 9 dígitos) -> variante com 8 dígitos e variantes com 55
+    if (digits.length === 11) {
+      const ddd = digits.slice(0, 2);
+      const rest = digits.slice(3);
+      variants.add(formatDestination(`55${digits}`));
+      variants.add(formatDestination(`55${ddd}${rest}`));
+      variants.add(formatDestination(`${ddd}${rest}`));
+    }
+    // 10 dígitos (DDD + 8 dígitos) -> variante com 9 dígitos e com 55
+    else if (digits.length === 10) {
+      const ddd = digits.slice(0, 2);
+      const rest = digits.slice(2);
+      variants.add(formatDestination(`55${digits}`));
+      variants.add(formatDestination(`55${ddd}9${rest}`));
+      variants.add(formatDestination(`${ddd}9${rest}`));
+    }
+  }
+
+  return Array.from(variants);
+}
+
+// Aguarda o loader (wa-js 4.x) / webpack (3.x) do WhatsApp Web estar pronto
+function ensureWebpackReady(timeoutMs = 20000): Promise<boolean> {
+  const { promise, resolve } = Promise.withResolvers<boolean>();
+
+  const currentFlags = (): WppLoaderFlags | undefined => {
+    const wpp = resolveWpp();
+    return wpp ? getLoaderFlags(wpp) : undefined;
+  };
+
+  const initial = currentFlags();
+  if (initial?.isReady) {
+    resolve(true);
+    return promise;
+  }
+
+  if (typeof initial?.onReady === 'function') {
+    initial.onReady(() => {
+      resolve(true);
+    });
+    setTimeout(() => {
+      resolve(Boolean(currentFlags()?.isReady));
+    }, timeoutMs);
+    return promise;
+  }
+
+  resolve(Boolean(initial?.isReady));
+  return promise;
+}
+
+// ---- Acesso ao namespace do wa-js -------------------------------------------------
+// O wa-js publica tudo em `self.WPP` (build webpack IIFE sem module.exports);
+// o import local ficava com `{}` vazio e por isso nunca funcionou.
+type WppCallable = (...args: unknown[]) => unknown;
+
+type WppChatModule = {
+  sendTextMessage?: WppCallable;
+  find?: WppCallable;
+  openChatBottom?: WppCallable;
+  getMessages?: (chatId: string, opts?: Record<string, unknown>) => Promise<unknown>;
+  markIsComposing?: WppCallable;
+  list?: WppCallable;
+  [key: string]: unknown;
+};
+
+type WppLoaderFlags = {
+  isReady?: boolean;
+  isInjected?: boolean;
+  isFullReady?: boolean;
+  onReady?: (listener: () => void, delay?: number) => void;
+};
+
+type WppBridge = {
+  chat?: WppChatModule;
+  conn?: { isRegistered?: () => boolean; getMyUserId?: () => string | null };
+  loader?: WppLoaderFlags;
+  webpack?: WppLoaderFlags;
+  isReady?: boolean;
+  isInjected?: boolean;
+  isFullReady?: boolean;
+  version?: string;
+  supportedWhatsappWeb?: string;
+  on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  [key: string]: unknown;
+};
+
+function resolveWpp(): WppBridge | undefined {
+  return window.WPP;
+}
+
+// wa-js 4.x: WPP.loader (no 3.x era WPP.webpack; o 4.x também re-exporta top-level)
+function getLoaderFlags(wpp: WppBridge): WppLoaderFlags {
+  if (wpp.loader) return wpp.loader;
+  if (wpp.webpack) return wpp.webpack;
+  return { isReady: wpp.isReady, isInjected: wpp.isInjected, isFullReady: wpp.isFullReady };
+}
+
+function getWppChat(): WppChatModule | undefined {
+  return resolveWpp()?.chat;
+}
+
+// Espera o namespace de envio do WPP ficar disponível (até ~6s) e monta um
+// diagnóstico exato do estado quando não fica (timing vs. incompatibilidade).
+async function waitForSendModule(timeoutMs = 6000): Promise<boolean> {
+  const start = Date.now();
+  for (;;) {
+    const chat = getWppChat();
+    if (chat && typeof chat.sendTextMessage === 'function') return true;
+    if (Date.now() - start >= timeoutMs) return false;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
+
+function getWppDiagnostics(): string {
+  const wpp = resolveWpp();
+  if (!wpp) return 'window.WPP=undefined (wa-js não carregou)';
+  const flags = getLoaderFlags(wpp);
+  const chat = getWppChat();
+  const chatState = chat === undefined ? 'undefined' : chat === null ? 'null' : typeof chat;
+  const fnState = chat ? typeof chat.sendTextMessage : 'n/a';
+  const wp = `isInjected=${String(flags.isInjected)}, isReady=${String(flags.isReady)}, isFullReady=${String(flags.isFullReady)}`;
+  return `window.WPP=presente, WPP.chat=${chatState}, sendTextMessage=${fnState}, loader(${wp}), wa-js ${wpp.version ?? '?'} (suporta WhatsApp Web ${wpp.supportedWhatsappWeb ?? '?'})`;
+}
+
+// Verifica, via Store interno do WhatsApp, se a mensagem de texto recém-enviada
+// foi aceita pelo servidor (ack >= 1), ficou pendente (ack = 0, relógio) ou
+// FALHOU (ack < 0, exibido como "!" pelo próprio WhatsApp Web).
+async function verifyLastSentStatus(
+  to: string,
+  content: string,
+  timeoutMs = 8000
+): Promise<{ status: 'sent' | 'failed' | 'pending' | 'not_found'; ack: number }> {
+  const chatIds = Array.from(new Set([formatDestination(to), ...getDestinationVariants(to)]));
+  const startedAt = Date.now();
+  let lastAck = 0;
+  let found = false;
+
+  for (;;) {
+    for (const chatId of chatIds) {
+      try {
+        const chatFn = getWppChat();
+        if (typeof chatFn?.getMessages !== 'function') {
+          return { status: 'not_found', ack: 0 };
+        }
+        const raw: unknown = await chatFn.getMessages(chatId, { count: 5 });
+        if (!Array.isArray(raw)) continue;
+
+        type StoredMsg = { fromMe?: boolean; body?: string; t?: number; ack?: number };
+        const messages = raw.filter((m): m is StoredMsg =>
+          typeof m === 'object' && m !== null
+        );
+        // A mensagem enviada por mim com o mesmo texto nos últimos 120s
+        const sentMsg = [...messages].reverse().find(
+          (msg) =>
+            msg.fromMe === true &&
+            msg.body === content &&
+            typeof msg.t === 'number' &&
+            Date.now() / 1000 - msg.t < 120
+        );
+
+        if (sentMsg) {
+          found = true;
+          const ack = typeof sentMsg.ack === 'number' ? sentMsg.ack : 0;
+          lastAck = ack;
+          if (ack >= 1) return { status: 'sent', ack };
+          if (ack < 0) return { status: 'failed', ack };
+        }
+      } catch {
+        // Chat ainda não indexado no Store — tenta a próxima variante
+      }
+    }
+
+    if (Date.now() - startedAt >= timeoutMs) break;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+
+  return { status: found ? 'pending' : 'not_found', ack: lastAck };
+}
+
+// Envio resiliente que testa automaticamente as variações de 8 e 9 dígitos da Meta
+async function dispatchWithFallback(to: string, content: string, options?: Record<string, unknown>): Promise<string> {
+  const targets = getDestinationVariants(to);
+  console.log(`[WA-Bridge-Main] Despachando com busca inteligente nas variantes:`, targets);
+
+  let lastError: Error | null = null;
+
+  for (const target of targets) {
+    try {
+      console.log(`[WA-Bridge-Main] Tentando enviar para: ${target}...`);
+
+      // 1. Cria a conversa e abre na tela
+      const chat = getWppChat();
+      try {
+        if (typeof chat?.find === 'function') {
+          await chat.find(target);
+        }
+        if (typeof chat?.openChatBottom === 'function') {
+          await chat.openChatBottom(target);
+        }
+      } catch (findErr) {
+        console.warn(`[WA-Bridge-Main] Aviso em find para ${target}:`, findErr);
+      }
+
+      // 2. Envia a mensagem com criação garantida de chat
+      const result: unknown = typeof chat?.sendTextMessage === 'function'
+        ? await chat.sendTextMessage(target, content, {
+            createChat: true,
+            ...(options ?? {})
+          })
+        : undefined;
+
+      if (result === undefined) {
+        throw new Error(`WPP.chat.sendTextMessage indisponível (${getWppDiagnostics()})`);
+      }
+
+      let messageId = 'ok';
+      if (result && typeof result === 'object') {
+        const idValue: unknown = Object.entries(result).find(([key]) => key === 'id')?.[1];
+        if (idValue && typeof idValue === 'object') {
+          const serialized: unknown = Object.entries(idValue).find(([key]) => key === '_serialized')?.[1];
+          if (serialized !== undefined) {
+            messageId = String(serialized);
+          }
+        } else if (typeof idValue === 'string') {
+          messageId = idValue;
+        }
+      } else if (typeof result === 'string') {
+        messageId = result;
+      }
+
+      console.log(`[WA-Bridge-Main] Mensagem despachada com sucesso para ${target}! ID: ${messageId}`);
+      return messageId;
+
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      console.warn(`[WA-Bridge-Main] Falha na variante ${target}: ${lastError.message}`);
+    }
+  }
+
+  throw lastError || new Error(`Não foi possível enviar para o número ${to}. Verifique se possui WhatsApp ativo.`);
+}
+
+function sanitizeMessage(raw: unknown): InboundMessageEvent {
+  const record = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  
+  const rawId = record.id;
+  const id = typeof rawId === 'object' && rawId !== null && '_serialized' in rawId
+    ? String((rawId as Record<string, unknown>)._serialized)
+    : String(rawId ?? '');
+
+  const rawFrom = record.from;
+  const from = typeof rawFrom === 'object' && rawFrom !== null && '_serialized' in rawFrom
+    ? String((rawFrom as Record<string, unknown>)._serialized)
+    : String(rawFrom ?? '');
+
+  const rawTo = record.to;
+  const to = typeof rawTo === 'object' && rawTo !== null && '_serialized' in rawTo
+    ? String((rawTo as Record<string, unknown>)._serialized)
+    : String(rawTo ?? '');
+
+  const rawChatId = record.chatId;
+  const chatId = typeof rawChatId === 'object' && rawChatId !== null && '_serialized' in rawChatId
+    ? String((rawChatId as Record<string, unknown>)._serialized)
+    : String(rawChatId ?? (from.endsWith('@g.us') ? from : (record.fromMe ? to : from)));
+
+  const timestamp = typeof record.t === 'number' ? record.t : Math.floor(Date.now() / 1000);
+  const fromMe = Boolean(record.fromMe || (rawId && typeof rawId === 'object' && 'fromMe' in rawId && (rawId as Record<string, unknown>).fromMe));
+  const isGroup = Boolean(record.isGroup || from.endsWith('@g.us') || chatId.endsWith('@g.us'));
+
+  let quotedMsgId: string | undefined;
+  let quotedMsgBody: string | undefined;
+
+  if (record.quotedMsgObj && typeof record.quotedMsgObj === 'object') {
+    const qObj = record.quotedMsgObj as Record<string, unknown>;
+    const qId = qObj.id;
+    quotedMsgId = typeof qId === 'object' && qId !== null && '_serialized' in qId
+      ? String((qId as Record<string, unknown>)._serialized)
+      : String(qId ?? '');
+    quotedMsgBody = typeof qObj.body === 'string' ? qObj.body : undefined;
+  } else if (record.quotedStanzaID) {
+    quotedMsgId = String(record.quotedStanzaID);
+  }
+
+  const rawSender = record.sender && typeof record.sender === 'object' ? (record.sender as Record<string, unknown>) : null;
+  const senderName = typeof record.notifyName === 'string'
+    ? record.notifyName
+    : (rawSender && typeof rawSender.name === 'string' ? rawSender.name : '');
+
+  const body = typeof record.body === 'string'
+    ? record.body
+    : (typeof record.caption === 'string' ? record.caption : '');
+
+  const hasMedia = Boolean(
+    record.hasMedia ||
+    record.mimetype ||
+    record.type === 'image' ||
+    record.type === 'video' ||
+    record.type === 'audio' ||
+    record.type === 'document'
+  );
+
+  return {
+    id,
+    chatId: chatId || from,
+    from,
+    to,
+    body,
+    type: typeof record.type === 'string' ? record.type : 'chat',
+    timestamp,
+    datetime: new Date(timestamp * 1000).toISOString(),
+    fromMe,
+    isGroup,
+    senderName,
+    hasMedia,
+    quotedMsgId,
+    quotedMsgBody
+  };
+}
+
+function postToIsolated(type: string, payload: unknown, correlationId?: string, error?: string): void {
+  const packet: MessageProtocol = {
+    source: 'WA_BRIDGE_MAIN',
+    type,
+    correlationId,
+    payload,
+    error
+  };
+  window.postMessage(packet, '*');
+}
+
+async function initWA(): Promise<void> {
+  try {
+    console.log('[WA-Bridge-Main] Waiting for WhatsApp Webpack onReady...');
+    await ensureWebpackReady();
+    console.log('[WA-Bridge-Main] WPP loader ready. Initializing events...');
+
+    const wpp = resolveWpp();
+    if (!wpp) {
+      throw new Error('window.WPP indisponível — o wa-js não executou (incompatível ou bloqueado).');
+    }
+    const conn = wpp.conn;
+
+    postToIsolated('WPP_INITIALIZED', {
+      ready: true,
+      authenticated: typeof conn?.isRegistered === 'function' ? conn.isRegistered() : true,
+      myId: typeof conn?.getMyUserId === 'function' ? conn.getMyUserId() : null
+    });
+
+    wpp.on?.('conn.main_ready', () => {
+      console.log('[WA-Bridge-Main] WPP event: conn.main_ready');
+      postToIsolated('WPP_READY', {
+        authenticated: typeof conn?.isRegistered === 'function' ? conn.isRegistered() : true,
+        myId: typeof conn?.getMyUserId === 'function' ? conn.getMyUserId() : null
+      });
+    });
+
+    wpp.on?.('conn.authenticated', () => {
+      console.log('[WA-Bridge-Main] WPP event: authenticated');
+      postToIsolated('WPP_AUTH_STATE', {
+        authenticated: true,
+        myId: typeof conn?.getMyUserId === 'function' ? conn.getMyUserId() : null
+      });
+    });
+
+    wpp.on?.('conn.logout', () => {
+      console.log('[WA-Bridge-Main] WPP event: logout');
+      postToIsolated('WPP_AUTH_STATE', { authenticated: false });
+    });
+
+    wpp.on?.('chat.new_message', (rawMsg: unknown) => {
+      try {
+        const sanitized = sanitizeMessage(rawMsg);
+        postToIsolated('WPP_NEW_MESSAGE', sanitized);
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error('[WA-Bridge-Main] Error handling new_message:', message);
+      }
+    });
+
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('[WA-Bridge-Main] Initialization error:', message);
+    postToIsolated('WPP_INIT_ERROR', { error: message });
+  }
+}
+
+function boot(): void {
+  window.addEventListener('message', async (event: MessageEvent<MessageProtocol>) => {
+  if (!event.data || event.data.source !== 'WA_BRIDGE_ISOLATED') {
+    return;
+  }
+
+  const { type, payload, correlationId } = event.data;
+
+  // Garante prontidão do Webpack antes de comandos de chat
+  await ensureWebpackReady();
+
+  try {
+    switch (type) {
+      case 'WPP_GET_STATUS': {
+        const wpp = resolveWpp();
+        const flags = wpp ? getLoaderFlags(wpp) : undefined;
+        const isReady = Boolean(flags?.isReady);
+        const conn = wpp?.conn;
+        const isAuthenticated = isReady && typeof conn?.isRegistered === 'function' ? conn.isRegistered() : true;
+        const myId = isAuthenticated && typeof conn?.getMyUserId === 'function' ? conn.getMyUserId() : null;
+
+        postToIsolated('WPP_STATUS_RESULT', {
+          isReady,
+          isAuthenticated,
+          myId
+        }, correlationId);
+        break;
+      }
+
+      case 'WPP_OPEN_CHAT': {
+        const p = payload as { to?: string } | undefined;
+        if (!p || !p.to) {
+          throw new Error('Parâmetro "to" é obrigatório');
+        }
+        const targets = getDestinationVariants(p.to);
+        let opened = false;
+        let activeChatId = '';
+
+        for (const target of targets) {
+          try {
+            const chat = getWppChat();
+            if (chat) {
+              if (typeof chat.find === 'function') {
+                await chat.find(target);
+              }
+              if (typeof chat.openChatBottom === 'function') {
+                opened = Boolean(await chat.openChatBottom(target));
+              }
+              if (opened) {
+                activeChatId = target;
+                break;
+              }
+            }
+          } catch {}
+        }
+
+        postToIsolated('WPP_OPEN_CHAT_RESULT', { success: opened, activeChatId, target: targets[0] }, correlationId);
+        break;
+      }
+
+      case 'WPP_SEND_TEXT': {
+        const p = payload as SendTextPayload | undefined;
+        if (!p || !p.to || !p.content) {
+          throw new Error('Parâmetros "to" e "content" são obrigatórios');
+        }
+
+        if (typeof getWppChat()?.sendTextMessage !== 'function') {
+          const sendReady = await waitForSendModule(6000);
+          if (!sendReady) {
+            throw new Error(
+              `Módulos de envio do WhatsApp Web indisponíveis (${getWppDiagnostics()}). ` +
+              `Recarregue a extensão e a página do WhatsApp Web; se persistir, o wa-js pode estar incompatível com a versão atual do WhatsApp Web.`
+            );
+          }
+        }
+
+        // Despacha com fallback automático de 8/9 dígitos
+        const messageId = await dispatchWithFallback(p.to, p.content, p.options);
+
+        // Confirma que o servidor do WhatsApp aceitou o envio (detecta "!")
+        const verification = await verifyLastSentStatus(p.to, p.content);
+        if (verification.status === 'failed') {
+          throw new Error(
+            `O WhatsApp Web RECUSOU o envio para ${p.to} (ack=${verification.ack}, falha exibida como "!" na conversa). ` +
+            `Isso geralmente indica: conexão instável/desconectada do WhatsApp Web, versão desatualizada ou restrição da conta. ` +
+            `Verifique o WhatsApp Web na tela.`
+          );
+        }
+        if (verification.status === 'pending') {
+          console.warn('[WA-Bridge-Main] Envio ainda pendente (relógio) após 8s — conexão instável com o WhatsApp Web.');
+        }
+
+        postToIsolated('WPP_SEND_TEXT_RESULT', { success: true, messageId, target: p.to }, correlationId);
+        break;
+      }
+
+      case 'WPP_VERIFY_SEND': {
+        const p = payload as { to?: string; content?: string } | undefined;
+        if (!p || !p.to || !p.content) {
+          throw new Error('Parâmetros "to" e "content" são obrigatórios');
+        }
+        const verification = await verifyLastSentStatus(p.to, p.content);
+        postToIsolated('WPP_VERIFY_SEND_RESULT', verification, correlationId);
+        break;
+      }
+
+      case 'WPP_SIMULATE_TYPING': {
+        const p = payload as SimulateTypingPayload | undefined;
+        if (!p || !p.to) {
+          throw new Error('Parâmetro "to" é obrigatório');
+        }
+        const target = formatDestination(p.to);
+        const duration = Math.max(500, Number(p.durationMs) || 2000);
+        const chat = getWppChat();
+        if (typeof chat?.markIsComposing === 'function') {
+          await chat.markIsComposing(target, duration);
+        }
+        postToIsolated('WPP_SIMULATE_TYPING_RESULT', { success: true, durationMs: duration }, correlationId);
+        break;
+      }
+
+      case 'WPP_GET_CHATS': {
+        const chat = getWppChat();
+        if (typeof chat?.list !== 'function') {
+          throw new Error(`WPP.chat.list indisponível (${getWppDiagnostics()})`);
+        }
+        const rawChats: unknown = await chat.list();
+        const chats: ChatSummary[] = (Array.isArray(rawChats) ? rawChats : []).map((chatItem: unknown) => {
+          const c = (chatItem && typeof chatItem === 'object' ? chatItem : {}) as Record<string, unknown>;
+          const rawId = c.id;
+          const id = typeof rawId === 'object' && rawId !== null && '_serialized' in rawId
+            ? String((rawId as Record<string, unknown>)._serialized)
+            : String(rawId ?? '');
+          const isGroup = Boolean(c.isGroup || id.endsWith('@g.us'));
+          
+          let name = typeof c.name === 'string' ? c.name : '';
+          if (!name && typeof c.formattedTitle === 'string') {
+            name = c.formattedTitle;
+          }
+          if (!name && c.contact && typeof c.contact === 'object') {
+            const contactObj = c.contact as Record<string, unknown>;
+            if (typeof contactObj.name === 'string') {
+              name = contactObj.name;
+            }
+          }
+          if (!name) {
+            name = id.split('@')[0] || 'Desconhecido';
+          }
+
+          const unreadCount = Number(c.unreadCount) || 0;
+          const timestamp = Number(c.t) || Math.floor(Date.now() / 1000);
+          
+          let lastMessage = '';
+          if (c.lastReceivedKey && typeof c.lastReceivedKey === 'object') {
+            const lk = c.lastReceivedKey as Record<string, unknown>;
+            lastMessage = typeof lk._serialized === 'string' ? lk._serialized : '';
+          }
+
+          return { id, name, isGroup, unreadCount, timestamp, lastMessage };
+        });
+
+        chats.sort((a, b) => b.timestamp - a.timestamp);
+        postToIsolated('WPP_GET_CHATS_RESULT', { chats }, correlationId);
+        break;
+      }
+
+      case 'WPP_GET_MESSAGES': {
+        const p = payload as GetMessagesPayload | undefined;
+        if (!p || !p.chatId) {
+          throw new Error('chatId é obrigatório para buscar mensagens');
+        }
+        const count = Math.min(200, Math.max(1, Number(p.count) || 50));
+        const chat = getWppChat();
+        if (typeof chat?.getMessages !== 'function') {
+          throw new Error(`WPP.chat.getMessages indisponível (${getWppDiagnostics()})`);
+        }
+        const rawMsgs: unknown = await chat.getMessages(p.chatId, {
+          count,
+          direction: 'before',
+          id: p.before
+        });
+
+        const messages = (Array.isArray(rawMsgs) ? rawMsgs : []).map(sanitizeMessage);
+        postToIsolated('WPP_GET_MESSAGES_RESULT', { chatId: p.chatId, messages }, correlationId);
+        break;
+      }
+
+      default:
+        console.warn('[WA-Bridge-Main] Unhandled message type:', type);
+    }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[WA-Bridge-Main] Error executing ${type}:`, message);
+      postToIsolated(`${type}_ERROR`, null, correlationId, message);
+    }
+  });
+
+  initWA();
+}

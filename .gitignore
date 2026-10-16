@@ -1,0 +1,11 @@
+node_modules/
+dist/
+build/
+*.log
+.DS_Store
+*.tsbuildinfo
+release/
+.env
+.env.local
+# Análise temporária de pacote wa-js (não versionar)
+temp-wa4/

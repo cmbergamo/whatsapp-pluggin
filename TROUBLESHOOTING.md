@@ -1,0 +1,158 @@
+# Guia de Troubleshooting e Catálogo de Erros Conhecidos
+
+Este guia reúne o histórico completo de erros encontrados durante o desenvolvimento, suas causas raízes exatas e os procedimentos aplicados para resolvê-los de forma duradoura.
+
+---
+
+## 📋 Catálogo de Problemas e Soluções
+
+### 1. `Cannot read properties of undefined (reading 'sendTextMessage')`
+
+- **Sintoma**: Ao tentar despachar uma mensagem, o erro acima aparecia no console ou no painel de diagnóstico da extensão.
+- **Causa Raiz**:
+  - No `@wppconnect/wa-js`, a propriedade `WPP.webpack.isReady` é um **booleano síncrono** (`boolean`) e **não uma Promise**. Fazer `await WPP.webpack.isReady` retornava `false` imediatamente sem aguardar o carregamento real dos módulos do WhatsApp Web.
+  - Ao tentar acessar `WPP.chat.sendTextMessage`, o objeto `WPP.chat` ainda estava `undefined` porque os módulos internos não haviam sido vinculados pelo loader do Webpack.
+- **Solução Aplicada**:
+  - Implementada a função de sincronização `ensureWebpackReady()`, que aguarda o callback oficial `WPP.webpack.onReady(...)` antes de qualquer execução de envio ou abertura de conversa.
+  - Adicionada verificação de segurança antes de acessar `WPP.chat`.
+
+---
+
+### 2. `Uncaught SyntaxError: Cannot use import statement outside a module`
+
+- **Sintoma**: Os scripts de conteúdo (`injected.js` e `isolated.js`) falhavam silenciosamente logo na linha 1 na aba do WhatsApp Web.
+- **Causa Raiz**:
+  - O Vite / Rollup, ao compilar múltiplos pontos de entrada, gerava code-splitting extraindo helpers para `chunks/_commonjsHelpers-...js` e inserindo um `import { ... } from "..."` na primeira linha dos content scripts.
+  - No Google Chrome Manifest V3, **content scripts declarados no `manifest.json` não são módulos ES** e rejeitam instruções `import` estáticas.
+- **Solução Aplicada**:
+  - Criado o plugin customizado `buildContentScriptsPlugin` no `extension/vite.config.ts`, que utiliza o `esbuild` para compilar `injected.ts` e `isolated.ts` como **arquivos IIFE 100% autocontidos** (`(() => { ... })();`) sem nenhum chunk externo compartilhado.
+
+---
+
+### 3. Mensagens Presas na Fila ("Fila Pendente: 1" ou mais)
+
+- **Sintoma**: O usuário clicava em enviar, a mensagem entrava na fila pendente e nunca era despachada pelo WhatsApp Web.
+- **Causas Raízes**:
+  1. **Falta da permissão `"tabs"`**: No Chrome MV3, sem a permissão `"tabs"`, `chrome.tabs.query` oculta a propriedade `url` das abas. O background não conseguia encontrar a aba do WhatsApp Web e congelava a fila.
+  2. **Delays orgânicos artificiais**: O motor de humanização estava aplicando intervalos variáveis de 20 a 35 segundos (`sleep`) mesmo em mensagens de teste disparadas manualmente pelo botão do popup.
+- **Soluções Aplicadas**:
+  - Adicionadas as permissões `"tabs"` e `"scripting"` no `extension/manifest.json`.
+  - Disparos manuais do popup agora utilizam `priority: 'high'`, que ignora pausas artificiais no background e despacha a mensagem imediatamente.
+  - Adicionado o botão **"🗑️ Limpar"** no popup para esvaziar a fila e zerar erros da memória com 1 clique.
+
+---
+
+### 4. Envio no Chat Errado (Conversa que Já Estava Aberta)
+
+- **Sintoma**: Ao solicitar envio para o número `A`, a mensagem era digitada na conversa com o contato `B` que já estava selecionada na tela.
+- **Causa Raiz**:
+  - A verificação de chat aberto (`isChatOpen`) continha um fallback que retornava `true` caso existisse **qualquer campo de mensagem aberto no rodapé**. Como já havia uma conversa aberta, o sistema achava que já era o destinatário e digitava nela.
+- **Solução Aplicada**:
+  - **Trava de Segurança Absoluta**: O sistema agora compara estritamente os dígitos e o nome do contato ativo no cabeçalho.
+  - **Se o chat ativo NÃO for o do destinatário, o envio é ABORTADO IMEDIATAMENTE** com mensagem de erro clara, impedindo qualquer digitação em conversas alheias.
+
+---
+
+### 5. `Não foi possível localizar o campo de pesquisa na barra lateral do WhatsApp Web`
+
+- **Sintoma**: A automação tentava buscar o contato na barra lateral, mas não encontrava o campo de pesquisa.
+- **Causa Raiz**:
+  - Em atualizações recentes, a Meta alterou o campo de pesquisa da barra lateral de um elemento `div[contenteditable="true"]` para uma tag **`<input type="text">`** padrão. Os seletores antigos procuravam apenas `div`.
+- **Solução Aplicada**:
+  - Ampliado o método `findSearchInput` para cobrir `#side input[type="text"]`, `#side input`, `[data-testid="chat-list-search"]`, botões de *"Nova conversa"* e seletores do editor Lexical.
+  - Adicionada detecção direta na lista de conversas recentes (`#pane-side`): se o contato já estiver visível na lateral, a extensão clica nele diretamente sem precisar pesquisar.
+
+---
+
+### 6. Contatos Não Encontrados por Causa do 9º Dígito no Brasil
+
+- **Sintoma**: Ao digitar o número com o 9º dígito (ex: `489991233224`), a busca dizia que o contato não foi encontrado.
+- **Causa Raiz**:
+  - Contas antigas do WhatsApp no Brasil muitas vezes foram registradas com 8 dígitos (`489912-3324`), enquanto celulares novos utilizam 9 dígitos (`4899912-3324`).
+- **Solução Aplicada**:
+  - Criada a função `getDestinationVariants(to)`: a extensão gera automaticamente as variantes possíveis (com 9 dígitos, sem 9 dígitos, com 55 e sem 55).
+  - Executa a função `dispatchWithFallback`: testa as variações com criação automática de conversa (`createChat: true`), garantindo que o WhatsApp Web encontre a conta correta independentemente de como foi registrada na Meta.
+
+---
+
+### 7. Envio Manual Travado — Overlay do Copilot Injetado na Árvore React do WhatsApp
+
+- **Sintoma**: Com a extensão ativa, a digitação/clique em **Enviar** no WhatsApp Web parava de funcionar (composer não respondia, foco era roubado, Enter não disparava). Ao desativar a extensão e recarregar a aba, o envio manual voltava imediatamente ao normal.
+- **Causa Raiz**:
+  - O `CopilotOverlayManager` injetava o botão com `footer.prepend(btn)` **dentro do `<footer>`**, que é parte do DOM gerenciado pelo React/Lexical do WhatsApp Web.
+  - O `MutationObserver` observava `document.body` com `subtree: true` e ficava **permanentemente ativo** (default `enabled: true`), rodando `checkAndInjectButton` a cada mutação.
+  - O React reconciliava a árvore, o Lexical re-renderizava o composer e o estado de foco/editor era dessincronizado — quebrando o envio manual.
+- **Solução Aplicada** (arquivos: `copilot-overlay.ts`, `isolated.ts`):
+  - Overlay movido para **Shadow DOM** (`attachShadow({ mode: 'closed' })`), com host `<div id="wa-bridge-copilot-host">` fixo posicionado em `document.body` — **fora** da árvore do React.
+  - `MutationObserver` agora observa apenas `#main` e **desconecta após a primeira injeção** (`observer.disconnect()`).
+  - Default de `enabled` virou `false` (só ativa via `chrome.storage` / popup).
+  - `insertBtn` agora usa seletor correto `#main footer div[contenteditable="true"]` em vez de `div[contenteditable="true"]` genérico (que pegava também o editor de busca).
+- **Regra Consolidada**: **NUNCA** injetar elementos dentro de `#main`, `footer`, ou qualquer nó que o React/Lexical do WhatsApp Web gerencie. Sempre usar Shadow DOM hospedado em `document.body`.
+
+---
+
+### 8. Content Scripts Duplicados por Re-Injeção do Background
+
+- **Sintoma**: Após navegação/reload, handlers de eventos e `chrome.runtime.onMessage` disparavam duas vezes; mensagens podiam ser enviadas em duplicidade ou o `postMessage` entre mundos ficava concorrente.
+- **Causa Raiz**:
+  - `background/index.ts` chama `chrome.scripting.executeScript` para reinjetar `isolated.js` e `injected.js` quando o `PING` falha, mas os content scripts **não tinham guarda de unicidade**.
+  - Cada re-execução registrava novos listeners (`window.addEventListener('message')`, `chrome.runtime.onMessage`, `WPP.on(...)`) sem remover os anteriores.
+- **Solução Aplicada** (arquivos: `injected.ts`, `isolated.ts`, `copilot-overlay.ts`):
+  - Flags globais de unicidade em cada mundo:
+    - `window.__WA_BRIDGE_MAIN_LOADED__` (injected / MAIN)
+    - `window.__WA_BRIDGE_ISOLATED_LOADED__` (isolated / ISOLATED)
+    - `window.__WA_COPILOT_LOADED__` (módulo do Copilot)
+  - Em `injected.ts`: `boot()` só executa se a flag ainda não estiver setada.
+  - Em `isolated.ts`: `window.addEventListener` e `chrome.runtime.onMessage.addListener` só registram se `!alreadyLoaded`.
+  - `CopilotOverlayManager` só instancia/init se `!alreadyLoaded`.
+  - A flag do Copilot é definida **no topo do módulo** (imports avaliam antes do corpo do entrypoint), então o `isolated.ts` lê `__WA_COPILOT_LOADED__` para decidir se instancia.
+  - `destroy()` reseta `window.__WA_COPILOT_LOADED__ = false` para permitir reativação limpa via popup.
+
+---
+
+### 9. Fallback DOM Agressivo Mascarando Erros do WPP
+
+- **Sintoma**: Quando o envio via `WPP.chat.sendTextMessage` falhava por qualquer motivo (timeout, chat ainda não aberto, "módulos inicializando"), o `isolated.ts` caía **automaticamente** no `BrowserAutomator.sendViaDom`, que digita no composer e clica no botão Enviar de forma sintética.
+- **Causa Raiz**:
+  - O `try/catch` em `isolated.ts` tratava **qualquer erro** do `sendToMain('WPP_SEND_TEXT')` como "vamos tentar via DOM", sem distinguir a causa.
+  - O `findSendButton()` tem fallback cego `footer button` que pega o **último botão** do footer — com o Copilot injetado lá, podia clicar no botão errado.
+- **Impacto**: envio podia falhar silenciosamente, ir para conversa errada, ou acionar a trava anti-chat-errado desnecessariamente.
+- **Solução Pendente** (itens 3–5 do plano, ainda não aplicados):
+  - Só usar `sendViaDom` quando o erro for comprovadamente "chat não encontrado/não aberto".
+  - Remover fallback `footer button` cego do `findSendButton`.
+  - Corrigir `ensureWebpackReady()` (cancelar `setTimeout` órfão, aguardar `WPP.chat` real).
+  - Adicionar teste E2E do fluxo `WPP_SEND_TEXT` em `extension/test/`.
+
+---
+
+### 10. "Contato não localizado na sua lista" — Import Vazio do wa-js (`import * as` → `{}`)
+
+- **Sintoma**: envio cancelado para `554899123224` (Tentativa 3/3): `O contato "554899123224" não foi localizado na sua lista do WhatsApp Web (testado com e sem o 9º dígito). O envio foi CANCELADO para proteger suas outras conversas.` O contato existia normalmente no WhatsApp; as variantes 8/9 dígitos não influenciavam.
+- **Causa Raiz**:
+  - `injected.ts` usava `import * as WPP from '@wppconnect/wa-js'`, mas o pacote distribui um build webpack IIFE que define `self.WPP` e **não** preenche `module.exports` → o import resolvia `{}`.
+  - Com `WPP.chat.sendTextMessage` sempre `undefined`, o fluxo `WPP_SEND_TEXT` nunca chegava a enviar → o `isolated.ts` caía no fallback DOM (`BrowserAutomator.selectContactInSidebar`), que só encontra contatos visíveis/indexados na sidebar → lançava o erro acima, mascarando a causa real.
+  - Agravante: `@wppconnect/wa-js` `3.12.0` (out/2024) desatualizado para o WhatsApp Web 2.3xx.
+  - Observação: este mesmo defeito é a causa raiz das entradas #1 e #9.
+- **Solução Aplicada** (arquivos: `injected.ts`, `extension/package.json`):
+  - `import '@wppconnect/wa-js'` (side effect — executa o boot) + `declare global { interface Window { WPP?: WppBridge } }`; todo acesso via `resolveWpp()`/`window.WPP`, sem cast inline (regra `ts-no-inline-cast-access`).
+  - Upgrade `3.12.0` → `4.7.0`.
+  - `getLoaderFlags()` cobre `WPP.loader` (4.x) e `WPP.webpack` (3.x); `ensureWebpackReady()` reescrito sobre essas flags (resolve via `onReady` quando disponível).
+  - Guards `typeof fn === 'function'` / `Array.isArray()` nos ~12 pontos de acesso (`initWA`/eventos, `dispatchWithFallback`, `verifyLastSentStatus`, `GET_STATUS`, `OPEN_CHAT`, `SEND_TEXT`, `SIMULATE_TYPING`, `GET_CHATS`, `GET_MESSAGES`).
+  - Bugfix: `WPP_GET_STATUS` reportava `isReady: true` e `isAuthenticated: true` hardcoded.
+- **Verificação**: `npx tsc --noEmit` ✓; `npm run build` ✓; Regra 1 (IIFE sem `import`) ✓; no bundle, `self.WPP=` (offset 818583) **antes** da guarda `__WA_BRIDGE_MAIN_LOADED__` (818740) ✓.
+- **Lição**: erros "de ambiente" (contato não encontrado) podem mascarar defeito de bootstrap do hook. Para bibliotecas que publicam globais via IIFE, `import * as` nunca funciona — ler via global tipado, sempre com guard de função, e diagnosticar o estado real (`getWppDiagnostics()`) antes de culpar o usuário/dados.
+
+---
+
+## 🩺 Checklist Rápido de Diagnóstico para o Desenvolvedor
+
+Se algo não estiver funcionando:
+
+1. **A aba do WhatsApp Web está aberta?**
+   - Deve haver pelo menos uma aba ativa em `https://web.whatsapp.com/` com login efetuado via QR Code.
+2. **A extensão foi recarregada após o build?**
+   - Sempre que rodar `npm run build`, acesse `chrome://extensions/` e clique no ícone de recarregar (🔄) no card da extensão. Em seguida, dê **um F5 na aba do WhatsApp Web**.
+3. **Consulte a caixa de erro do Popup**:
+   - Abra o popup da extensão: se houver falha, a caixinha vermelha exibirá o erro exato acompanhado do botão **"📋 Copiar Erro"**.
+4. **Verifique os testes automatizados**:
+   - Execute `npm test` no terminal para garantir que os motores de exportação SQLite e a suíte E2E estão 100% íntegros.

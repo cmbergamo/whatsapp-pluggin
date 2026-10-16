@@ -1,0 +1,430 @@
+import type { RateMetrics, ExportFilterOptions, IntegrationConfig } from '../types';
+
+interface PopupStatusData {
+  whatsappReady: boolean;
+  whatsappAuthenticated: boolean;
+  bridgeConnected: boolean;
+  metrics: RateMetrics;
+  integrationConfig: IntegrationConfig;
+}
+
+interface ExportResponseData {
+  format: 'json' | 'sqlite';
+  json?: unknown;
+  base64?: string;
+  totalChats?: number;
+  totalMessages?: number;
+}
+
+// Master Switch
+const masterSwitchCard = document.getElementById('master-switch-card') as HTMLElement;
+const masterIntegrationToggle = document.getElementById('master-integration-toggle') as HTMLInputElement;
+const masterIndicatorDot = document.getElementById('master-indicator-dot') as HTMLElement;
+const masterSwitchSubtitle = document.getElementById('master-switch-subtitle') as HTMLElement;
+const masterSwitchDetails = document.getElementById('master-switch-details') as HTMLElement;
+
+// Elementos da Interface
+const badgeWa = document.getElementById('badge-wa') as HTMLElement;
+const riskBadge = document.getElementById('risk-badge') as HTMLElement;
+const stat5min = document.getElementById('stat-5min') as HTMLElement;
+const statHour = document.getElementById('stat-hour') as HTMLElement;
+const statQueue = document.getElementById('stat-queue') as HTMLElement;
+const statDeadletter = document.getElementById('stat-deadletter') as HTMLElement;
+const statStatusMessage = document.getElementById('stat-status-message') as HTMLElement;
+const btnForceRetry = document.getElementById('btn-force-retry') as HTMLButtonElement;
+const btnClearQueue = document.getElementById('btn-clear-queue') as HTMLButtonElement;
+const btnEmergencyPause = document.getElementById('btn-emergency-pause') as HTMLButtonElement;
+
+// Caixa de Diagnóstico de Erro
+const errorBox = document.getElementById('error-box') as HTMLElement;
+const errorMessageDetail = document.getElementById('error-message-detail') as HTMLElement;
+const btnCopyError = document.getElementById('btn-copy-error') as HTMLButtonElement;
+
+// Abas
+const tabBtnDashboard = document.getElementById('tab-btn-dashboard') as HTMLButtonElement;
+const tabBtnIntegration = document.getElementById('tab-btn-integration') as HTMLButtonElement;
+const tabBtnExporter = document.getElementById('tab-btn-exporter') as HTMLButtonElement;
+const tabBtnSettings = document.getElementById('tab-btn-settings') as HTMLButtonElement;
+
+const tabDashboard = document.getElementById('tab-dashboard') as HTMLElement;
+const tabIntegration = document.getElementById('tab-integration') as HTMLElement;
+const tabExporter = document.getElementById('tab-exporter') as HTMLElement;
+const tabSettings = document.getElementById('tab-settings') as HTMLElement;
+
+// Disparo Rápido
+const quickTo = document.getElementById('quick-to') as HTMLInputElement;
+const quickMsg = document.getElementById('quick-msg') as HTMLInputElement;
+const btnQuickSend = document.getElementById('btn-quick-send') as HTMLButtonElement;
+
+// Configuração de Integração
+const cfgOutWebhook = document.getElementById('cfg-out-webhook') as HTMLInputElement;
+const cfgInPolling = document.getElementById('cfg-in-polling') as HTMLInputElement;
+const cfgPollingSec = document.getElementById('cfg-polling-sec') as HTMLInputElement;
+const cfgIntegrationKey = document.getElementById('cfg-integration-key') as HTMLInputElement;
+const btnSaveIntegration = document.getElementById('btn-save-integration') as HTMLButtonElement;
+
+// Exportador
+const exportScope = document.getElementById('export-scope') as HTMLSelectElement;
+const exportPii = document.getElementById('export-pii') as HTMLInputElement;
+const exportFaq = document.getElementById('export-faq') as HTMLInputElement;
+const btnExportJson = document.getElementById('btn-export-json') as HTMLButtonElement;
+const btnExportSqlite = document.getElementById('btn-export-sqlite') as HTMLButtonElement;
+const exportProgressContainer = document.getElementById('export-progress-container') as HTMLElement;
+const exportProgressBar = document.getElementById('export-progress-bar') as HTMLElement;
+const exportStatusText = document.getElementById('export-status-text') as HTMLElement;
+const exportPercentText = document.getElementById('export-percent-text') as HTMLElement;
+
+// Anti-Ban
+const cfgRateMin = document.getElementById('cfg-rate-min') as HTMLInputElement;
+const cfgRateHour = document.getElementById('cfg-rate-hour') as HTMLInputElement;
+const btnSaveAntiban = document.getElementById('btn-save-antiban') as HTMLButtonElement;
+
+// Alternância de Abas
+function selectTab(activeTab: 'dashboard' | 'integration' | 'exporter' | 'settings'): void {
+  const tabs = [
+    { name: 'dashboard', btn: tabBtnDashboard, section: tabDashboard },
+    { name: 'integration', btn: tabBtnIntegration, section: tabIntegration },
+    { name: 'exporter', btn: tabBtnExporter, section: tabExporter },
+    { name: 'settings', btn: tabBtnSettings, section: tabSettings }
+  ];
+
+  for (const t of tabs) {
+    if (t.name === activeTab) {
+      t.btn.classList.add('text-emerald-400', 'border-b-2', 'border-emerald-400', 'font-semibold');
+      t.btn.classList.remove('text-slate-400');
+      t.section.classList.remove('hidden');
+    } else {
+      t.btn.classList.remove('text-emerald-400', 'border-b-2', 'border-emerald-400', 'font-semibold');
+      t.btn.classList.add('text-slate-400');
+      t.section.classList.add('hidden');
+    }
+  }
+}
+
+tabBtnDashboard.addEventListener('click', () => selectTab('dashboard'));
+tabBtnIntegration.addEventListener('click', () => selectTab('integration'));
+tabBtnExporter.addEventListener('click', () => selectTab('exporter'));
+tabBtnSettings.addEventListener('click', () => selectTab('settings'));
+
+// Atualização Visual do Master Switch
+function updateMasterSwitchUI(enabled: boolean): void {
+  masterIntegrationToggle.checked = enabled;
+
+  if (enabled) {
+    masterSwitchCard.className = 'mb-3.5 p-3 rounded-xl border transition-all duration-300 bg-emerald-950/40 border-emerald-500/50 shadow-sm';
+    masterIndicatorDot.className = 'w-3 h-3 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.8)] transition-colors duration-300';
+    masterSwitchSubtitle.textContent = 'Status: LIGADO (Ativo para automações e outros programas)';
+    masterSwitchSubtitle.className = 'block text-[11px] text-emerald-400/90';
+    masterSwitchDetails.classList.remove('hidden');
+  } else {
+    masterSwitchCard.className = 'mb-3.5 p-3 rounded-xl border transition-all duration-300 bg-slate-800/80 border-slate-700';
+    masterIndicatorDot.className = 'w-3 h-3 rounded-full bg-slate-500 shadow-sm transition-colors duration-300';
+    masterSwitchSubtitle.textContent = 'Status: DESLIGADO (Nenhum programa externo conectado)';
+    masterSwitchSubtitle.className = 'block text-[11px] text-slate-400';
+    masterSwitchDetails.classList.add('hidden');
+  }
+}
+
+// Ouvinte do Master Switch
+masterIntegrationToggle.addEventListener('change', async () => {
+  const isEnabled = masterIntegrationToggle.checked;
+  updateMasterSwitchUI(isEnabled);
+
+  await chrome.runtime.sendMessage({
+    type: 'POPUP_SET_INTEGRATION_STATE',
+    payload: { enabled: isEnabled }
+  });
+});
+
+// Atualização Periódica de Status
+async function refreshStatus(): Promise<void> {
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'POPUP_GET_STATUS' }) as { success: boolean; data?: PopupStatusData };
+    if (!res || !res.success || !res.data) {
+      return;
+    }
+
+    const { whatsappReady, whatsappAuthenticated, metrics, integrationConfig } = res.data;
+
+    // Atualiza Master Switch
+    if (integrationConfig) {
+      updateMasterSwitchUI(integrationConfig.enabled);
+    }
+
+    // Badge WhatsApp
+    if (whatsappReady && whatsappAuthenticated) {
+      badgeWa.className = 'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/20 text-emerald-400 border border-emerald-500/30';
+      badgeWa.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> WA Conectado';
+    } else {
+      badgeWa.className = 'inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-medium bg-red-500/20 text-red-400 border border-red-500/30';
+      badgeWa.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-red-400"></span> WA Offline';
+    }
+
+    // Contadores
+    stat5min.textContent = String(metrics.sentLast5Minutes);
+    statHour.textContent = `${metrics.sentLastHour} / 120`;
+    statQueue.textContent = String(metrics.queueLength);
+    statDeadletter.textContent = String(metrics.deadLetterCount);
+
+    // Mensagem de Status da Fila
+    if (metrics.statusMessage) {
+      statStatusMessage.textContent = metrics.statusMessage;
+    }
+
+    // Caixa de Erro
+    if (metrics.lastErrorDetails && metrics.lastErrorDetails.trim().length > 0) {
+      errorBox.classList.remove('hidden');
+      errorMessageDetail.textContent = metrics.lastErrorDetails;
+    } else {
+      errorBox.classList.add('hidden');
+    }
+
+    // Semáforo de Risco Anti-Ban
+    if (metrics.isBlocked) {
+      riskBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold bg-red-500/20 text-red-300 border border-red-500/30';
+      riskBadge.textContent = 'LIMITE ATINGIDO (BLOQUEADO)';
+    } else if (metrics.isWarning) {
+      riskBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30';
+      riskBadge.textContent = 'ATENÇÃO (>80% COTA)';
+    } else {
+      riskBadge.className = 'px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
+      riskBadge.textContent = 'RISCO BAIXO';
+    }
+
+    // Botão de Pausa de Emergência
+    if (metrics.isPaused) {
+      btnEmergencyPause.textContent = 'Retomar Envios';
+      btnEmergencyPause.className = 'px-3 py-1 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition';
+    } else {
+      btnEmergencyPause.textContent = 'Pausar Envios';
+      btnEmergencyPause.className = 'px-3 py-1 rounded-lg text-xs font-semibold bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 border border-amber-500/40 transition';
+    }
+
+  } catch {
+    // Background ainda inicializando
+  }
+}
+
+// Botão Copiar Erro
+btnCopyError.addEventListener('click', async () => {
+  const text = errorMessageDetail.textContent || '';
+  if (text) {
+    await navigator.clipboard.writeText(text);
+    const orig = btnCopyError.textContent;
+    btnCopyError.textContent = '✓ Copiado!';
+    setTimeout(() => {
+      btnCopyError.textContent = orig;
+    }, 2000);
+  }
+});
+
+// Botões da Fila
+btnForceRetry.addEventListener('click', async () => {
+  btnForceRetry.disabled = true;
+  statStatusMessage.textContent = 'Tentando reprocessar fila agora...';
+  try {
+    await chrome.runtime.sendMessage({ type: 'POPUP_RETRY_QUEUE' });
+  } finally {
+    btnForceRetry.disabled = false;
+    void refreshStatus();
+  }
+});
+
+btnClearQueue.addEventListener('click', async () => {
+  await chrome.runtime.sendMessage({ type: 'POPUP_CLEAR_QUEUE' });
+  errorBox.classList.add('hidden');
+  errorMessageDetail.textContent = '';
+  void refreshStatus();
+});
+
+btnEmergencyPause.addEventListener('click', async () => {
+  await chrome.runtime.sendMessage({ type: 'POPUP_TOGGLE_PAUSE' });
+  await refreshStatus();
+});
+
+// Disparo Direto no WhatsApp
+btnQuickSend.addEventListener('click', async () => {
+  let to = quickTo.value.trim().replace(/[^\d+]/g, '');
+  const message = quickMsg.value.trim();
+
+  if (!to || !message) {
+    alert('Preencha o número de destino e a mensagem');
+    return;
+  }
+
+  // Normalização automática de números brasileiros
+  if ((to.length === 10 || to.length === 11) && !to.startsWith('55')) {
+    to = `55${to}`;
+  }
+
+  btnQuickSend.disabled = true;
+  btnQuickSend.textContent = 'Enviando agora...';
+
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: 'POPUP_DIRECT_SEND',
+      payload: { to, message, priority: 'high', simulateTyping: true }
+    }) as { success: boolean; data?: { status: string }; error?: string };
+
+    if (!res || !res.success) {
+      throw new Error(res?.error || 'Erro ao enviar mensagem.');
+    }
+
+    quickMsg.value = '';
+    statStatusMessage.textContent = `Disparado para ${to}! Olhe a tela do WhatsApp.`;
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    alert(`Erro no disparo: ${msg}`);
+  } finally {
+    btnQuickSend.disabled = false;
+    btnQuickSend.textContent = 'Enviar pelo WhatsApp (Digitação Humana)';
+    void refreshStatus();
+  }
+});
+
+// Salvar Configurações de Integração
+btnSaveIntegration.addEventListener('click', async () => {
+  const newConfig: Partial<IntegrationConfig> = {
+    outgoingWebhookUrl: cfgOutWebhook.value.trim(),
+    pollingUrl: cfgInPolling.value.trim(),
+    pollingIntervalSec: Math.max(2, Number(cfgPollingSec.value) || 5),
+    apiKey: cfgIntegrationKey.value.trim()
+  };
+
+  btnSaveIntegration.disabled = true;
+  btnSaveIntegration.textContent = 'Salvando...';
+
+  try {
+    await chrome.runtime.sendMessage({
+      type: 'POPUP_UPDATE_INTEGRATION_CONFIG',
+      payload: newConfig
+    });
+    alert('Configurações de integração salvas com sucesso!');
+  } finally {
+    btnSaveIntegration.disabled = false;
+    btnSaveIntegration.textContent = 'Salvar Configurações de Integração';
+  }
+});
+
+// Ouvinte de Progresso da Exportação
+chrome.runtime.onMessage.addListener((msg: unknown) => {
+  if (!msg || typeof msg !== 'object') return;
+  const m = msg as Record<string, unknown>;
+  if (m.type === 'EXPORT_PROGRESS' && m.payload && typeof m.payload === 'object') {
+    const p = m.payload as Record<string, unknown>;
+    exportProgressContainer.classList.remove('hidden');
+    exportStatusText.textContent = String(p.currentChatName || 'Processando...');
+    const percent = Math.min(100, Math.max(0, Number(p.percent) || 0));
+    exportPercentText.textContent = `${percent}%`;
+    exportProgressBar.style.width = `${percent}%`;
+  }
+});
+
+// Ações de Exportação
+async function handleExport(format: 'json' | 'sqlite'): Promise<void> {
+  const scope = exportScope.value as 'all' | 'contacts' | 'groups';
+  const sanitizePii = exportPii.checked;
+  const includeQuotedFaq = exportFaq.checked;
+
+  exportProgressContainer.classList.remove('hidden');
+  exportStatusText.textContent = 'Iniciando extração do WhatsApp...';
+  exportPercentText.textContent = '0%';
+  exportProgressBar.style.width = '0%';
+
+  btnExportJson.disabled = true;
+  btnExportSqlite.disabled = true;
+
+  try {
+    const filterOptions: ExportFilterOptions & { format: 'json' | 'sqlite' } = {
+      format,
+      scope,
+      sanitizePii,
+      includeQuotedFaq
+    };
+
+    const res = await chrome.runtime.sendMessage({
+      type: 'POPUP_TRIGGER_EXPORT',
+      payload: filterOptions
+    }) as { success: boolean; data?: ExportResponseData; error?: string };
+
+    if (!res || !res.success || !res.data) {
+      throw new Error(res?.error || 'Erro durante a exportação.');
+    }
+
+    exportPercentText.textContent = '100%';
+    exportProgressBar.style.width = '100%';
+    exportStatusText.textContent = 'Arquivo gerado com sucesso! Iniciando download...';
+
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+
+    if (format === 'json') {
+      const jsonBlob = new Blob([JSON.stringify(res.data.json, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(jsonBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `whatsapp-dataset-${timestamp}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } else if (format === 'sqlite' && res.data.base64) {
+      const binaryString = atob(res.data.base64);
+      const len = binaryString.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+      const sqliteBlob = new Blob([bytes], { type: 'application/x-sqlite3' });
+      const url = URL.createObjectURL(sqliteBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `whatsapp-dataset-${timestamp}.sqlite`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+  } catch (err: unknown) {
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    alert(`Erro na exportação: ${errorMsg}`);
+  } finally {
+    btnExportJson.disabled = false;
+    btnExportSqlite.disabled = false;
+  }
+}
+
+btnExportJson.addEventListener('click', () => handleExport('json'));
+btnExportSqlite.addEventListener('click', () => handleExport('sqlite'));
+
+// Salvar Configurações Anti-Ban
+btnSaveAntiban.addEventListener('click', async () => {
+  const settings = {
+    maxPerMinute: Number(cfgRateMin.value) || 15,
+    maxPerHour: Number(cfgRateHour.value) || 120
+  };
+
+  await chrome.runtime.sendMessage({
+    type: 'POPUP_UPDATE_SETTINGS',
+    payload: { rateLimits: settings }
+  });
+
+  alert('Parâmetros Anti-Ban salvos com sucesso!');
+  void refreshStatus();
+});
+
+// Carregar Configurações Iniciais Salvas
+async function loadStoredSettings(): Promise<void> {
+  const stored = await chrome.storage.local.get(['integrationConfig', 'rateLimits']);
+  if (stored.integrationConfig && typeof stored.integrationConfig === 'object') {
+    const cfg = stored.integrationConfig as Partial<IntegrationConfig>;
+    updateMasterSwitchUI(Boolean(cfg.enabled));
+    if (cfg.outgoingWebhookUrl) cfgOutWebhook.value = cfg.outgoingWebhookUrl;
+    if (cfg.pollingUrl) cfgInPolling.value = cfg.pollingUrl;
+    if (cfg.pollingIntervalSec) cfgPollingSec.value = String(cfg.pollingIntervalSec);
+    if (cfg.apiKey) cfgIntegrationKey.value = cfg.apiKey;
+  }
+}
+
+// Inicialização
+loadStoredSettings();
+void refreshStatus();
+setInterval(() => {
+  void refreshStatus();
+}, 1500);

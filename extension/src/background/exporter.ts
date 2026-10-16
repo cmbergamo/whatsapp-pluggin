@@ -1,0 +1,287 @@
+import initSqlJs, { type Database } from 'sql.js';
+import type { ChatSummary, InboundMessageEvent, ExportFilterOptions } from '../types';
+
+export interface ExportProgress {
+  phase: 'fetching_chats' | 'fetching_messages' | 'building_dataset' | 'done' | 'error';
+  totalChats: number;
+  processedChats: number;
+  totalMessages: number;
+  currentChatName: string;
+  percent: number;
+}
+
+export interface JsonDatasetOutput {
+  metadata: {
+    exportedAt: string;
+    totalChats: number;
+    totalMessages: number;
+    filters: ExportFilterOptions;
+    version: string;
+  };
+  chats: ChatSummary[];
+  messages: InboundMessageEvent[];
+  faqTurns: Array<{
+    userQuestion: string;
+    agentAnswer: string;
+    chatId: string;
+    datetime: string;
+  }>;
+}
+
+export type ProgressCallback = (progress: ExportProgress) => void;
+
+export interface ExporterDataProvider {
+  getChats: () => Promise<ChatSummary[]>;
+  getMessages: (chatId: string, count: number, before?: string) => Promise<InboundMessageEvent[]>;
+}
+
+export class DatasetExporter {
+  private dataProvider: ExporterDataProvider;
+
+  constructor(dataProvider: ExporterDataProvider) {
+    this.dataProvider = dataProvider;
+  }
+
+  public sanitizeText(text: string): string {
+    if (!text) return '';
+    return text
+      // CPF brasileiro (formatado ou puro com 11 dígitos)
+      .replace(/\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b/g, '[CPF]')
+      // Cartão de crédito
+      .replace(/\b(?:\d{4}[-\s]?){3}\d{4}\b/g, '[CARTAO]')
+      // E-mail
+      .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[EMAIL]')
+      // Telefones brasileiros internacionais ou locais (+55 11 99999-9999, (11) 98888-8888, etc)
+      .replace(/(?:\+?55\s?)?(?:\(?0?[1-9]{2}\)?\s?)(?:9\s?)?\d{4}[-\s]?\d{4}\b/g, '[TELEFONE]');
+  }
+
+  public sanitizeEvent(msg: InboundMessageEvent, sanitizePii: boolean): InboundMessageEvent {
+    if (!sanitizePii) return msg;
+
+    return {
+      ...msg,
+      body: this.sanitizeText(msg.body),
+      quotedMsgBody: msg.quotedMsgBody ? this.sanitizeText(msg.quotedMsgBody) : undefined,
+      senderName: msg.senderName ? '[USUARIO]' : ''
+    };
+  }
+
+  public async fetchAllData(
+    options: ExportFilterOptions,
+    onProgress?: ProgressCallback
+  ): Promise<{ chats: ChatSummary[]; messages: InboundMessageEvent[] }> {
+    if (onProgress) {
+      onProgress({
+        phase: 'fetching_chats',
+        totalChats: 0,
+        processedChats: 0,
+        totalMessages: 0,
+        currentChatName: 'Obtendo lista de conversas...',
+        percent: 0
+      });
+    }
+
+    const allChats = await this.dataProvider.getChats();
+
+    // Filtra pelo escopo desejado
+    const targetChats = allChats.filter((c) => {
+      if (options.scope === 'contacts' && c.isGroup) return false;
+      if (options.scope === 'groups' && !c.isGroup) return false;
+      return true;
+    });
+
+    const totalChats = targetChats.length;
+    const collectedMessages: InboundMessageEvent[] = [];
+
+    const startTimestamp = options.startDate ? Math.floor(new Date(options.startDate).getTime() / 1000) : 0;
+    const endTimestamp = options.endDate ? Math.floor(new Date(options.endDate).getTime() / 1000) : Infinity;
+
+    for (let i = 0; i < totalChats; i++) {
+      const chat = targetChats[i];
+      const chatName = chat.name || chat.id;
+
+      if (onProgress) {
+        onProgress({
+          phase: 'fetching_messages',
+          totalChats,
+          processedChats: i + 1,
+          totalMessages: collectedMessages.length,
+          currentChatName: chatName,
+          percent: Math.floor(((i + 1) / totalChats) * 85)
+        });
+      }
+
+      try {
+        // Busca paginada por lotes de 100 mensagens para cada chat
+        let fetchedInChat = 0;
+        let lastMessageId: string | undefined;
+        const maxPerChat = 500; // Limite de segurança por conversa na exportação padrão
+
+        while (fetchedInChat < maxPerChat) {
+          const batch = await this.dataProvider.getMessages(chat.id, 100, lastMessageId);
+          if (!batch || batch.length === 0) {
+            break;
+          }
+
+          for (const rawMsg of batch) {
+            if (rawMsg.timestamp >= startTimestamp && rawMsg.timestamp <= endTimestamp) {
+              const sanitized = this.sanitizeEvent(rawMsg, options.sanitizePii);
+              collectedMessages.push(sanitized);
+            }
+          }
+
+          fetchedInChat += batch.length;
+          lastMessageId = batch[batch.length - 1]?.id;
+
+          if (batch.length < 100) {
+            break;
+          }
+        }
+      } catch (err: unknown) {
+        const errorMsg = err instanceof Error ? err.message : String(err);
+        console.warn(`[DatasetExporter] Erro ao obter mensagens do chat ${chat.id}:`, errorMsg);
+      }
+    }
+
+    // Ordenação cronológica ascendente
+    collectedMessages.sort((a, b) => a.timestamp - b.timestamp);
+
+    return {
+      chats: targetChats,
+      messages: collectedMessages
+    };
+  }
+
+  public generateJsonDataset(
+    chats: ChatSummary[],
+    messages: InboundMessageEvent[],
+    options: ExportFilterOptions
+  ): JsonDatasetOutput {
+    // Monta pares pergunta/resposta baseados em quoted_msg_id
+    const messageMap = new Map<string, InboundMessageEvent>();
+    for (const msg of messages) {
+      if (msg.id) {
+        messageMap.set(msg.id, msg);
+      }
+    }
+
+    const faqTurns: Array<{ userQuestion: string; agentAnswer: string; chatId: string; datetime: string }> = [];
+
+    for (const msg of messages) {
+      if (msg.fromMe && msg.quotedMsgId && messageMap.has(msg.quotedMsgId)) {
+        const userMsg = messageMap.get(msg.quotedMsgId);
+        if (userMsg && !userMsg.fromMe && userMsg.body && msg.body) {
+          faqTurns.push({
+            userQuestion: userMsg.body,
+            agentAnswer: msg.body,
+            chatId: msg.chatId,
+            datetime: msg.datetime
+          });
+        }
+      }
+    }
+
+    return {
+      metadata: {
+        exportedAt: new Date().toISOString(),
+        totalChats: chats.length,
+        totalMessages: messages.length,
+        filters: options,
+        version: '1.0.0'
+      },
+      chats,
+      messages,
+      faqTurns
+    };
+  }
+
+  public async generateSqliteDatabase(
+    chats: ChatSummary[],
+    messages: InboundMessageEvent[]
+  ): Promise<Uint8Array> {
+    const wasmUrl = typeof chrome !== 'undefined' && chrome.runtime?.getURL
+      ? chrome.runtime.getURL('vendor/sql-wasm.wasm')
+      : 'vendor/sql-wasm.wasm';
+
+    const SQL = await initSqlJs({
+      locateFile: () => wasmUrl
+    });
+
+    const db: Database = new SQL.Database();
+
+    // Criação das tabelas e índices
+    db.run(`
+      CREATE TABLE chats (
+        id TEXT PRIMARY KEY,
+        name TEXT,
+        is_group INTEGER,
+        last_activity INTEGER
+      );
+
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY,
+        chat_id TEXT,
+        sender TEXT,
+        from_me INTEGER,
+        body TEXT,
+        type TEXT,
+        timestamp INTEGER,
+        datetime TEXT,
+        quoted_msg_id TEXT,
+        quoted_msg_body TEXT,
+        FOREIGN KEY(chat_id) REFERENCES chats(id)
+      );
+
+      CREATE INDEX idx_messages_chat_id ON messages(chat_id);
+      CREATE INDEX idx_messages_timestamp ON messages(timestamp);
+      CREATE INDEX idx_messages_quoted ON messages(quoted_msg_id);
+
+      CREATE VIEW v_faq_turnos AS
+      SELECT
+        m_user.body AS pergunta_cliente,
+        m_bot.body AS resposta_atendente,
+        m_user.chat_id,
+        m_bot.datetime
+      FROM messages m_user
+      JOIN messages m_bot ON m_bot.quoted_msg_id = m_user.id
+      WHERE m_user.from_me = 0 AND m_bot.from_me = 1;
+    `);
+
+    // Inserção em transação para alta performance
+    db.run('BEGIN TRANSACTION;');
+
+    const insertChat = db.prepare('INSERT OR REPLACE INTO chats (id, name, is_group, last_activity) VALUES (?, ?, ?, ?)');
+    for (const chat of chats) {
+      insertChat.run([chat.id, chat.name, chat.isGroup ? 1 : 0, chat.timestamp]);
+    }
+    insertChat.free();
+
+    const insertMsg = db.prepare(`
+      INSERT OR REPLACE INTO messages (
+        id, chat_id, sender, from_me, body, type, timestamp, datetime, quoted_msg_id, quoted_msg_body
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    for (const msg of messages) {
+      insertMsg.run([
+        msg.id,
+        msg.chatId,
+        msg.from,
+        msg.fromMe ? 1 : 0,
+        msg.body,
+        msg.type,
+        msg.timestamp,
+        msg.datetime,
+        msg.quotedMsgId ?? null,
+        msg.quotedMsgBody ?? null
+      ]);
+    }
+    insertMsg.free();
+
+    db.run('COMMIT;');
+
+    const binaryData = db.export();
+    db.close();
+    return binaryData;
+  }
+}
