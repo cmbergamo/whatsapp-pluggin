@@ -121,10 +121,146 @@ async function testSqliteGeneration() {
   console.log(`✓ Binário SQLite gerado com sucesso: ${binary.byteLength} bytes`);
 
   db.close();
-  console.log('\n🎉 TODOS OS TESTES DO EXPORTER SQLITE/PII PASSARAM COM SUCESSO!\n');
+  console.log('✓ Testes de sanitização PII e schema SQLite concluídos');
 }
 
-testSqliteGeneration().catch((err) => {
-  console.error('❌ Falha nos testes do Exporter:', err);
-  process.exit(1);
-});
+// 3. Deduplicação na paginação (âncora inclusiva do WPP.chat.getMessages)
+async function testPaginationDedup() {
+  console.log('\n[Teste 3] Deduplicação de mensagens na paginação (âncora inclusiva)...');
+  const { DatasetExporter } = await import('../src/background/exporter.ts');
+
+  const chat = {
+    id: '5511999991111@c.us',
+    name: 'Cliente Teste',
+    isGroup: false,
+    unreadCount: 0,
+    timestamp: 1710002500
+  };
+
+  const TOTAL = 250;
+  // Ordem decrescente (índice 0 = mais recente), como direction: 'before'
+  const allMessages = [];
+  for (let i = TOTAL; i >= 1; i--) {
+    allMessages.push({
+      id: `true_${chat.id}_${i}@false`,
+      chatId: chat.id,
+      from: chat.id,
+      to: 'me',
+      body: `Mensagem ${i}`,
+      type: 'chat',
+      timestamp: 1710000000 + i,
+      datetime: new Date((1710000000 + i) * 1000).toISOString(),
+      fromMe: false,
+      isGroup: false,
+      hasMedia: false
+    });
+  }
+
+  let calls = 0;
+  const exporter = new DatasetExporter({
+    getChats: async () => [chat],
+    getMessages: async (_chatId, count, before) => {
+      calls++;
+      if (!before) return allMessages.slice(0, count);
+      const anchorIndex = allMessages.findIndex((m) => m.id === before);
+      if (anchorIndex === -1) return [];
+      // Reproduz o comportamento do wa-js: a mensagem âncora é inclusa
+      return allMessages.slice(anchorIndex, anchorIndex + count);
+    }
+  });
+
+  const filter = { scope: 'all', sanitizePii: false, includeQuotedFaq: false };
+  const { messages } = await exporter.fetchAllData(filter);
+
+  const uniqueIds = new Set(messages.map((m) => m.id));
+  assert.strictEqual(
+    messages.length,
+    TOTAL,
+    `Esperava ${TOTAL} mensagens únicas, obtive ${messages.length} (duplicatas na fronteira de páginas)`
+  );
+  assert.strictEqual(uniqueIds.size, TOTAL, 'Nenhum id de mensagem pode se repetir');
+  for (let i = 1; i < messages.length; i++) {
+    assert.ok(
+      messages[i].timestamp >= messages[i - 1].timestamp,
+      'Mensagens devem permanecer ordenadas por timestamp'
+    );
+  }
+
+  // Dataset JSON precisa sair deduplicado, inclusive se o chamador repassar cópias
+  const dataset = exporter.generateJsonDataset([chat], [...messages, messages[0]], filter);
+  assert.strictEqual(dataset.messages.length, TOTAL, 'generateJsonDataset deve remover duplicatas');
+  assert.strictEqual(
+    dataset.metadata.totalMessages,
+    TOTAL,
+    'metadata.totalMessages deve refletir mensagens únicas'
+  );
+
+  console.log(
+    `✓ ${messages.length} mensagens únicas em ${calls} chamadas paginadas ` +
+      '(252 brutas - 2 âncoras repetidas = 250)'
+  );
+}
+
+// 4. Guarda contra paginação estagnada (provider repetindo a mesma página)
+async function testPaginationStallGuard() {
+  console.log('\n[Teste 4] Guarda de paginação estagnada (página repetida pelo provider)...');
+  const { DatasetExporter } = await import('../src/background/exporter.ts');
+
+  const chat = {
+    id: '5511888882222@c.us',
+    name: 'Cliente Estagnado',
+    isGroup: false,
+    unreadCount: 0,
+    timestamp: 1710009999
+  };
+
+  const page = [];
+  for (let i = 100; i >= 1; i--) {
+    page.push({
+      id: `true_${chat.id}_${i}@false`,
+      chatId: chat.id,
+      from: chat.id,
+      to: 'me',
+      body: `Msg ${i}`,
+      type: 'chat',
+      timestamp: 1710005000 + i,
+      datetime: new Date((1710005000 + i) * 1000).toISOString(),
+      fromMe: false,
+      isGroup: false,
+      hasMedia: false
+    });
+  }
+
+  let calls = 0;
+  const exporter = new DatasetExporter({
+    getChats: async () => [chat],
+    getMessages: async (_chatId, count) => {
+      calls++;
+      // Provider que ignora `before` e sempre devolve a mesma última página
+      return page.slice(0, count);
+    }
+  });
+
+  const { messages } = await exporter.fetchAllData({
+    scope: 'all',
+    sanitizePii: false,
+    includeQuotedFaq: false
+  });
+
+  assert.strictEqual(messages.length, 100, `Esperava 100 mensagens únicas, obtive ${messages.length}`);
+  assert.strictEqual(new Set(messages.map((m) => m.id)).size, 100, 'Sem duplicatas quando a página não avança');
+  assert.strictEqual(calls, 2, `Guarda deve encerrar após detectar estagnação (2 chamadas), houve ${calls}`);
+
+  console.log(`✓ Paginação estagnada encerrou em ${calls} chamadas sem duplicar mensagens`);
+}
+
+testSqliteGeneration()
+  .then(() => testPaginationDedup())
+  .then(() => testPaginationStallGuard())
+  .then(() => {
+    console.log('\n🎉 TODOS OS TESTES DO EXPORTER PASSARAM COM SUCESSO!\n');
+  })
+  .catch((err) => {
+    console.error('❌ Falha nos testes do Exporter:', err);
+    process.exit(1);
+  });

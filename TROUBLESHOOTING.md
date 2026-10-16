@@ -144,6 +144,24 @@ Este guia reúne o histórico completo de erros encontrados durante o desenvolvi
 
 ---
 
+### 11. Mensagens Duplicadas na Exportação (Âncora Inclusiva da Paginação)
+
+- **Sintoma**: ao exportar conversas (JSON/SQLite), parte das mensagens saía repetida — 1 cópia a cada ~100 mensagens por conversa (fronteira de páginas), com mais duplicatas quando a paginação não avançava.
+- **Causa Raiz**:
+  - `DatasetExporter.fetchAllData` pagina com `WPP.chat.getMessages(chatId, { count: 100, direction: 'before', id: lastMessageId })`.
+  - No `@wppconnect/wa-js` 4.7.0 a mensagem âncora (o `id`/`before` passado) é **inclusa** no resultado: o `count--` (`if (!options.id && id) count--`) só ocorre quando a âncora NÃO é explícita → cada página repetia a última mensagem da anterior (250 reais → 252 brutas).
+  - Agravante: com âncora vazia (última mensagem sem `id`), o provider recebia `before: undefined` e devolvia a última página de novo, repetindo-a até `maxPerChat` (500).
+  - `generateJsonDataset` repassava `messages` cru → `metadata.totalMessages` e `faqTurns` também contavam duplicatas. O SQLite não era afetado (PK `id` + `INSERT OR REPLACE`).
+- **Solução Aplicada** (arquivos: `extension/src/background/exporter.ts`, `extension/test/exporter.test.mjs`):
+  - Dedup global em `fetchAllData`: `Set` de chaves via `buildMessageKey()` (id MsgKey serializado; fallback `chatId|timestamp|from|fromMe|body` quando id vazio).
+  - Guarda de estagnação: quebra a paginação se a nova âncora vier vazia ou igual à anterior, em vez de rebuscar a mesma página.
+  - `dedupeMessages()` aplicado em `generateJsonDataset` → `messages`, `metadata.totalMessages` e `faqTurns` sem repetições mesmo com entrada crua do chamador.
+  - Testes 3 e 4 no `exporter.test.mjs` importando o `DatasetExporter` **real** (Node 24 importa `.ts` nativamente): âncora inclusiva (250 únicas em 3 chamadas) e provider estagnado (encerra em 2 chamadas).
+- **Verificação**: `node extension/test/exporter.test.mjs` ✓; `npx tsc -p extension/tsconfig.json --noEmit` ✓; `npm --prefix extension run build` ✓ + checagem Regra 1 (IIFE sem `import`) ✓; `npm test` → exit 0 ✓.
+- **Lição**: paginação sobre APIs de mensageria não tem offset estável garantido — deduplicar por id é barato e cobre âncora inclusiva, páginas repetidas e chats repetidos; sempre acrescente guarda de progresso (âncora nova) para não loopar até o limite de segurança.
+
+---
+
 ## 🩺 Checklist Rápido de Diagnóstico para o Desenvolvedor
 
 Se algo não estiver funcionando:

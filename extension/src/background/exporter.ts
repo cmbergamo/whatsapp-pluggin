@@ -66,6 +66,27 @@ export class DatasetExporter {
     };
   }
 
+  /** Chave de unicidade de uma mensagem (id MsgKey; fallback composto sem id). */
+  private buildMessageKey(msg: InboundMessageEvent): string {
+    return (
+      msg.id ||
+      [msg.chatId, msg.timestamp, msg.from, msg.fromMe, msg.body].join('|')
+    );
+  }
+
+  /** Remove mensagens repetidas preservendo a primeira ocorrência. */
+  public dedupeMessages(messages: InboundMessageEvent[]): InboundMessageEvent[] {
+    const seen = new Set<string>();
+    const unique: InboundMessageEvent[] = [];
+    for (const msg of messages) {
+      const key = this.buildMessageKey(msg);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      unique.push(msg);
+    }
+    return unique;
+  }
+
   public async fetchAllData(
     options: ExportFilterOptions,
     onProgress?: ProgressCallback
@@ -92,6 +113,10 @@ export class DatasetExporter {
 
     const totalChats = targetChats.length;
     const collectedMessages: InboundMessageEvent[] = [];
+    // Unicidade global de mensagens na exportação (ids são MsgKey serializados,
+    // únicos entre conversas). Evita duplicatas vindas da paginação e de chats
+    // repetidos na lista de conversas.
+    const seenMessageKeys = new Set<string>();
 
     const startTimestamp = options.startDate ? Math.floor(new Date(options.startDate).getTime() / 1000) : 0;
     const endTimestamp = options.endDate ? Math.floor(new Date(options.endDate).getTime() / 1000) : Infinity;
@@ -124,14 +149,32 @@ export class DatasetExporter {
           }
 
           for (const rawMsg of batch) {
-            if (rawMsg.timestamp >= startTimestamp && rawMsg.timestamp <= endTimestamp) {
-              const sanitized = this.sanitizeEvent(rawMsg, options.sanitizePii);
-              collectedMessages.push(sanitized);
+            if (rawMsg.timestamp < startTimestamp || rawMsg.timestamp > endTimestamp) {
+              continue;
             }
+
+            // O WPP.chat.getMessages({ direction: 'before', id }) inclui a
+            // mensagem âncora (o `before` passado) no resultado, repetindo 1
+            // mensagem na fronteira de cada página. Descarta qualquer mensagem
+            // já coletada (por id; fallback de composição se id estiver vazio).
+            const messageKey = this.buildMessageKey(rawMsg);
+            if (seenMessageKeys.has(messageKey)) {
+              continue;
+            }
+            seenMessageKeys.add(messageKey);
+
+            collectedMessages.push(this.sanitizeEvent(rawMsg, options.sanitizePii));
           }
 
           fetchedInChat += batch.length;
-          lastMessageId = batch[batch.length - 1]?.id;
+
+          const nextAnchor = batch[batch.length - 1]?.id ?? '';
+          // Sem âncora nova (mensagem sem id ou página repetida pelo provider):
+          // não há como avançar — encerra em vez de rebuscar a mesma página.
+          if (!nextAnchor || nextAnchor === lastMessageId) {
+            break;
+          }
+          lastMessageId = nextAnchor;
 
           if (batch.length < 100) {
             break;
@@ -157,9 +200,13 @@ export class DatasetExporter {
     messages: InboundMessageEvent[],
     options: ExportFilterOptions
   ): JsonDatasetOutput {
+    // Deduplicação defensiva: garante dataset e totalMessages livres de
+    // repetições mesmo quando o chamador repassa mensagens cruas.
+    const uniqueMessages = this.dedupeMessages(messages);
+
     // Monta pares pergunta/resposta baseados em quoted_msg_id
     const messageMap = new Map<string, InboundMessageEvent>();
-    for (const msg of messages) {
+    for (const msg of uniqueMessages) {
       if (msg.id) {
         messageMap.set(msg.id, msg);
       }
@@ -167,7 +214,7 @@ export class DatasetExporter {
 
     const faqTurns: Array<{ userQuestion: string; agentAnswer: string; chatId: string; datetime: string }> = [];
 
-    for (const msg of messages) {
+    for (const msg of uniqueMessages) {
       if (msg.fromMe && msg.quotedMsgId && messageMap.has(msg.quotedMsgId)) {
         const userMsg = messageMap.get(msg.quotedMsgId);
         if (userMsg && !userMsg.fromMe && userMsg.body && msg.body) {
@@ -185,12 +232,12 @@ export class DatasetExporter {
       metadata: {
         exportedAt: new Date().toISOString(),
         totalChats: chats.length,
-        totalMessages: messages.length,
+        totalMessages: uniqueMessages.length,
         filters: options,
         version: '1.0.0'
       },
       chats,
-      messages,
+      messages: uniqueMessages,
       faqTurns
     };
   }
