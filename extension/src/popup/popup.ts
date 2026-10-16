@@ -328,6 +328,19 @@ async function handleExport(format: 'json' | 'sqlite'): Promise<void> {
   btnExportSqlite.disabled = true;
 
   try {
+    // Diagnóstico amigável: sem a permissão "downloads" no manifest ATIVO, o
+    // Chrome bloqueia downloads múltiplos ("Este site deseja baixar vários
+    // arquivos?") e o popup precisa ficar confirmando. A permissão existe no
+    // código novo — se estiver ausente aqui, a extensão em execução é a
+    // antiga (manifest não recarregado).
+    const hasDownloadsPermission = await chrome.permissions.contains({ permissions: ['downloads'] });
+    if (!hasDownloadsPermission) {
+      throw new Error(
+        'Permissão "downloads" não ativa. Abra chrome://extensions, remova a extensão antiga e clique em ' +
+          '"Carregar sem compactação" selecionando a pasta extension/dist (a nova permissão exige recarga completa).'
+      );
+    }
+
     const res = await chrome.runtime.sendMessage({
       type: 'POPUP_EXPORT_START',
       payload: { format, scope, sanitizePii, includeQuotedFaq } as ExportFilterOptions & { format: 'json' | 'sqlite' }

@@ -85,7 +85,7 @@ O projeto é estruturado em um monorepo gerenciado por npm workspaces:
   - Orquestrador de mensageria e ciclo de vida.
   - Mantém a instância do `HumanizerEngine`: gerencia fila com prioridade (`normal` vs `high`), rate limit sliding window e dead-letter queue.
   - Mantém o `IntegrationEngine`: executa Webhooks HTTP de saída (Push) e polling de fila externa (Pull) quando o Master Switch estiver ligado.
-  - Executa o `DatasetExporter`: extração paginada de conversas, sanitização de PII e compilação do banco SQLite via WebAssembly (`sql.js`). A exportação é **fragmentada por chat e dirigida pelo service worker** (`POPUP_EXPORT_START` + eventos `EXPORT_PROGRESS`): uma conversa é exportada e baixada por vez via `chrome.downloads` (permissão `downloads`), sobrevivendo ao fechamento do popup; após cada conversa o background dispara `WPP_RELEASE_CHAT` para liberar as mensagens hidratadas do `MsgStore` na aba (evita `Out of Memory` com histórico grande).
+  - Executa o `DatasetExporter`: extração paginada de conversas, sanitização de PII e compilação do banco SQLite via WebAssembly (`sql.js`). A exportação é **fragmentada por chat e dirigida pelo service worker** (`POPUP_EXPORT_START` + eventos `EXPORT_PROGRESS`): uma conversa é exportada por vez e baixada via um **offscreen document** (`src/offscreen/offscreen.ts`, permissões `downloads` + `offscreen`) que cria Blob URLs — o SW não tem `URL.createObjectURL` e `data:` URLs estouram a memória. O loop sobrevive ao fechamento do popup; após cada conversa o background dispara `WPP_RELEASE_CHAT` para liberar as mensagens hidratadas do `MsgStore` na aba (evita `Out of Memory` com histórico grande).
   - Keep-Alive: alarme `chrome.alarms` a cada 15 segundos para evitar suspensão prematura do worker.
 
 ---

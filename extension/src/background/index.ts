@@ -79,6 +79,83 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+// ---------------------------------------------------------------------------
+// Downloads via offscreen document (Blob URLs)
+// ---------------------------------------------------------------------------
+
+// O service worker do MV3 não tem `URL.createObjectURL`. A alternativa seria
+// `data:` URL em base64, que multiplica o arquivo por ~3x em strings no heap
+// do SW e só é liberada quando o download completa — com downloads pendurados
+// (permissão/limite), as strings acumulam e estouram a memória (Out of
+// Memory). O offscreen document tem heap próprio e usa Blob URLs
+// (refcounted), então a memória é devolvida ao final de cada download.
+interface OffscreenDownloadResult {
+  success: boolean;
+  error?: string;
+}
+
+const pendingOffscreenDownloads = new Map<string, (result: OffscreenDownloadResult) => void>();
+
+chrome.runtime.onMessage.addListener((message: unknown) => {
+  const msg = message as { source?: string; correlationId?: string; success?: boolean; error?: string } | undefined;
+  if (!msg || msg.source !== 'WA_BRIDGE_OFFSCREEN' || !msg.correlationId) {
+    return;
+  }
+  const resolve = pendingOffscreenDownloads.get(msg.correlationId);
+  if (resolve) {
+    pendingOffscreenDownloads.delete(msg.correlationId);
+    resolve({ success: Boolean(msg.success), error: msg.error });
+  }
+});
+
+async function ensureOffscreenDocument(): Promise<void> {
+  const hasDoc = await chrome.offscreen.hasDocument();
+  if (hasDoc) return;
+  await chrome.offscreen.createDocument({
+    url: 'offscreen.html',
+    // "BLOBS" é a razão correta para criar Blob URLs fora do SW.
+    reasons: [chrome.offscreen.Reason.BLOBS],
+    justification: 'Criar Blob URLs para baixar os arquivos da exportação sem estourar a memória do service worker.'
+  });
+}
+
+/**
+ * Envia os bytes ao offscreen document e aguarda o download CONCLUIR antes de
+ * retornar (backpressure): no máximo 1 arquivo em voo por vez, e a memória do
+ * Blob é liberada antes de processar o próximo chat.
+ */
+async function downloadViaOffscreen(bytes: Uint8Array, mime: string, filename: string): Promise<void> {
+  await ensureOffscreenDocument();
+
+  const correlationId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+  const { promise, resolve, reject } = Promise.withResolvers<OffscreenDownloadResult>();
+
+  pendingOffscreenDownloads.set(correlationId, resolve);
+
+  // Timeout de segurança: se o offscreen não responder (documento descartado,
+  // download pendurado), não deixa o loop travado para sempre.
+  const timeout = setTimeout(() => {
+    if (pendingOffscreenDownloads.delete(correlationId)) {
+      reject(new Error(`Timeout aguardando download de ${filename}`));
+    }
+  }, 5 * 60 * 1000);
+
+  try {
+    await chrome.runtime.sendMessage({
+      type: 'OFFSCREEN_DOWNLOAD',
+      payload: { bytes, mime, filename, correlationId }
+    });
+
+    const result = await promise;
+    if (!result.success) {
+      throw new Error(result.error || `Download de ${filename} falhou`);
+    }
+  } finally {
+    clearTimeout(timeout);
+    pendingOffscreenDownloads.delete(correlationId);
+  }
+}
+
 // Envia comando para a aba do WhatsApp Web (sem nunca recarregar a página)
 async function sendToWhatsAppTab<T = unknown>(type: string, payload?: unknown): Promise<T> {
   let tabId = activeWhatsAppTabId;
@@ -486,15 +563,11 @@ async function runPerChatExport(
 
         if (format === 'sqlite') {
           const binary = await exporter.generateSqliteDatabase([chat], messages);
-          // data: URL (não blob:) porque URL.createObjectURL não existe em
-          // service worker; chrome.downloads aceita data URLs.
-          const dataUrl = `data:application/octet-stream;base64,${uint8ToBase64(binary)}`;
-          await chrome.downloads.download({ url: dataUrl, filename: `${fileBase}.sqlite`, saveAs: false });
+          await downloadViaOffscreen(binary, 'application/x-sqlite3', `${fileBase}.sqlite`);
         } else {
           const json = exporter.generateJsonDataset([chat], messages, filter);
           const bytes = new TextEncoder().encode(JSON.stringify(json, null, 2));
-          const dataUrl = `data:application/json;base64,${uint8ToBase64(bytes)}`;
-          await chrome.downloads.download({ url: dataUrl, filename: `${fileBase}.json`, saveAs: false });
+          await downloadViaOffscreen(bytes, 'application/json', `${fileBase}.json`);
         }
 
         exportRunState.exportedFiles += 1;

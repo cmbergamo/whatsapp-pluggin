@@ -88,7 +88,7 @@ Este guia contém as **regras inegociáveis, convenções arquiteturais e armadi
 - **Diretriz**:
   - **Um chat por vez, um arquivo por conversa**: usar `DatasetExporter.listTargetChats()` + `fetchChatMessages()` (nunca `fetchAllData` no fluxo do popup — ele é só compatibilidade da bridge). Cada conversa vira `whatsapp-<chat>-<ts>.json|.sqlite`, baixada antes de processar a próxima.
   - **Loop no service worker**: `POPUP_EXPORT_START` dispara `runPerChatExport()` no background; progresso via eventos `EXPORT_PROGRESS`; estado consultável com `POPUP_EXPORT_STATUS`. Fechar o popup não aborta a exportação.
-  - **Downloads via `chrome.downloads`** (permissão `downloads` no manifest): `a.click()` com blob URL dispara o prompt "Este site deseja baixar vários arquivos?" a partir do 2º arquivo, que rouba o foco e destrói o popup. Em service worker não existe `URL.createObjectURL` — usar `data:` URLs.
+  - **Downloads via offscreen document** (permissões `downloads` + `offscreen`): `a.click()` com blob URL dispara o prompt "Este site deseja baixar vários arquivos?" que rouba o foco e destrói o popup; `data:` URL no SW multiplica o arquivo por ~3x em strings e acumula se o download fica pendurado. O service worker não tem `URL.createObjectURL` — enviar os bytes ao offscreen document (`src/offscreen/offscreen.ts`), que cria Blob URL, baixa via `chrome.downloads` e revoga ao final. O background aguarda a conclusão (backpressure: 1 arquivo em voo por vez).
   - **Liberar o store após cada chat**: chamar `WPP_RELEASE_CHAT` (best-effort, fire-and-forget) após exportar cada conversa; o handler pula o chat ativo/visível e cargas em andamento. Ver `TROUBLESHOOTING.md` itens 12 e 13.
 - **Verificação**:
   ```bash

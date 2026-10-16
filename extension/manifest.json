@@ -9,7 +9,8 @@
     "notifications",
     "tabs",
     "scripting",
-    "downloads"
+    "downloads",
+    "offscreen"
   ],
   "host_permissions": [
     "https://web.whatsapp.com/*",

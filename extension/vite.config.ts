@@ -74,6 +74,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         popup: resolve(__dirname, 'popup.html'),
+        offscreen: resolve(__dirname, 'offscreen.html'),
         'background/index': resolve(__dirname, 'src/background/index.ts')
       },
       output: {

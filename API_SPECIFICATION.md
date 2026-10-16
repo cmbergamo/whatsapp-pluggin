@@ -111,7 +111,7 @@ O seu backend (Python Flask/FastAPI, n8n, Node.js) deve responder com HTTP 200 e
 
 O arquivo `.sqlite` gerado pelo exportador da extensão é um banco SQLite 3 padrão criado em memória via WebAssembly (`sql.js`).
 
-> **Nota (exportação fragmentada)**: a exportação via popup gera **um arquivo por conversa** (`whatsapp-<chat>-<timestamp>.sqlite|.json`), um por vez, dirigida pelo service worker (sobrevive ao fechamento do popup) — para nunca acumular o histórico inteiro em memória (causa raiz de "Código de erro: Out of Memory"). O endpoint da bridge `POST /api/export` ainda entrega um banco único agregado.
+> **Nota (exportação fragmentada)**: a exportação via popup gera **um arquivo por conversa** (`whatsapp-<chat>-<timestamp>.sqlite|.json`), um por vez, dirigida pelo service worker (sobrevive ao fechamento do popup) e baixado por um **offscreen document** com Blob URLs (backpressure: 1 download em voo por vez) — para nunca acumular o histórico inteiro em memória (causa raiz de "Código de erro: Out of Memory"). O endpoint da bridge `POST /api/export` ainda entrega um banco único agregado.
 
 ### Schema das Tabelas
 
