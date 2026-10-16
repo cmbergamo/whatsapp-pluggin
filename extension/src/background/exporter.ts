@@ -54,6 +54,16 @@ export interface ExporterDataProvider {
 export class DatasetExporter {
   private dataProvider: ExporterDataProvider;
 
+  /**
+   * Teto de segurança de mensagens coletadas POR CONVERSA. Protege contra um
+   * único chat gigante (ex: grupo com 1M de mensagens) estourar a memória do
+   * renderer do WhatsApp DURANTE a hidratação — antes de podermos liberar.
+   * Ao atingir, a conversa é exportada parcialmente com aviso, em vez de
+   * derrubar a aba (Out of Memory). Não é um limite de negócio: contas
+   * normais ficam muito abaixo.
+   */
+  private static readonly MAX_MESSAGES_PER_CHAT = 250000;
+
   constructor(dataProvider: ExporterDataProvider) {
     this.dataProvider = dataProvider;
   }
@@ -170,6 +180,17 @@ export class DatasetExporter {
         pagesFetched += 1;
         if (pagesFetched > 100000) {
           console.warn(`[Exporter] Guarda de segurança atingida em ${chatName} (${pagesFetched} páginas).`);
+          break;
+        }
+
+        // Rede de segurança contra chat gigante: a hidratação vai carregando
+        // no renderer do WhatsApp a cada página; se a conversa crescer além
+        // do teto, cortamos antes de estourar a memória da aba (OOM).
+        if (collectedMessages.length >= DatasetExporter.MAX_MESSAGES_PER_CHAT) {
+          console.warn(
+            `[Exporter] Conversa ${chatName} excedeu o teto de segurança ` +
+              `(${DatasetExporter.MAX_MESSAGES_PER_CHAT} mensagens); exportando parcial para evitar OOM.`
+          );
           break;
         }
 

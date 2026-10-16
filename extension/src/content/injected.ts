@@ -174,9 +174,31 @@ type WppChatStoreLike = {
   get?: (chatId: string) => ChatModelLike | undefined;
 };
 
+// Modelo mínimo de uma mensagem já carregada (usado para identificar a qual
+// conversa pertence quando varremos o MsgStore global).
+type MsgModelLike = {
+  id?: { remote?: unknown; toString?: () => string };
+  chatId?: unknown;
+  t?: number;
+};
+
+// MsgStore GLOBAL do WhatsApp: coleção com TODAS as MsgModel já hidratadas,
+// de todos os chats. `chat.msgs.reset()` limpa só a collection do chat, mas
+// este store continua referenciando os modelos — sem limpá-lo, a memória do
+// renderer nunca é devolvida e o OOM volta em contas com histórico grande.
+type WppMsgStoreLike = {
+  getModelsArray?: () => MsgModelLike[];
+  remove?: (model: MsgModelLike) => unknown;
+  reset?: () => void;
+};
+
 type WppBridge = {
   chat?: WppChatModule;
-  whatsapp?: { ChatStore?: WppChatStoreLike; [key: string]: unknown };
+  whatsapp?: {
+    ChatStore?: WppChatStoreLike;
+    MsgStore?: WppMsgStoreLike;
+    [key: string]: unknown;
+  };
   conn?: { isRegistered?: () => boolean; getMyUserId?: () => string | null };
   loader?: WppLoaderFlags;
   webpack?: WppLoaderFlags;
@@ -338,17 +360,23 @@ async function hydrateEarlierMsgs(
 }
 
 /**
- * Libera as mensagens hidratadas de UMA conversa do MsgStore após a
- * exportação. O WhatsApp Web mantém `chat.msgs` em memória por chat e não
- * descarrega sozinho; exportar várias conversas grandes sem liberar acumula
- * todo o histórico no renderer e derruba a aba (Out of Memory / página em
- * branco). Pula o chat ativo (visível) para nunca afetar a UI aberta.
+ * Libera as mensagens hidratadas de UMA conversa após a exportação.
  *
- * Segurança: só reseta se nenhuma carga estiver em andamento e o chat não
- * estiver ativo; o WhatsApp recarrega do IndexedDB quando o usuário abrir
- * a conversa novamente.
+ * O WhatsApp Web mantém as mensagens em DOIS lugares:
+ *  1. `chat.msgs` — a collection da conversa;
+ *  2. `MsgStore` — a collection GLOBAL com TODAS as MsgModel já hidratadas.
+ *
+ * Limpar só `chat.msgs` (primeira versão) não devolve a memória: o `MsgStore`
+ * global continua referenciando os modelos, então exportar várias conversas
+ * grandes acumulava tudo no renderer e derrubava a aba (Out of Memory /
+ * página em branco). Por isso a liberação também remove do `MsgStore` global
+ * as mensagens daquela conversa.
+ *
+ * Pula o chat ativo (visível) para nunca afetar a UI aberta. Segurança: só
+ * reseta se nenhuma carga estiver em andamento; o WhatsApp recarrega do
+ * IndexedDB quando o chat for aberto de novo.
  */
-function releaseChatMsgs(chatId: string): { released: boolean; reason?: string } {
+function releaseChatMsgs(chatId: string): { released: boolean; reason?: string; purgedFromGlobal?: number } {
   const chat = resolveChatModel(chatId);
   if (!chat) {
     return { released: false, reason: 'chat não encontrado no store' };
@@ -364,16 +392,55 @@ function releaseChatMsgs(chatId: string): { released: boolean; reason?: string }
     return { released: false, reason: 'carga de mensagens em andamento; liberação adiada' };
   }
 
+  let purgedFromGlobal = 0;
   try {
+    // 2) Remove primeiro do MsgStore GLOBAL (só as mensagens deste chat),
+    // enquanto `chat.msgs` ainda tem os modelos como referência segura.
+    const globalStore = resolveWpp()?.whatsapp?.MsgStore;
+    if (globalStore?.getModelsArray && globalStore.remove) {
+      try {
+        const models = globalStore.getModelsArray();
+        if (Array.isArray(models)) {
+          for (const m of models) {
+            if (messageBelongsToChat(m, chatId)) {
+              globalStore.remove(m);
+              purgedFromGlobal += 1;
+            }
+          }
+        }
+      } catch (err: unknown) {
+        // Best-effort: se o store global não expõe a API esperada, seguimos
+        // com o reset da collection do chat (efeito parcial, mas sem quebrar).
+        console.warn('[WA-Bridge-Main] Falha ao limpar MsgStore global:', err);
+      }
+    }
+
+    // 1) Limpa a collection da conversa e o estado de carga, para que o
+    // WhatsApp reidrata do IndexedDB sob demanda quando o chat for aberto.
     chat.msgs?.reset?.();
-    // Volta o estado de carga ao inicial para que o WhatsApp reidrata do
-    // IndexedDB sob demanda quando o chat for aberto de novo.
     state?.reset?.();
-    return { released: true };
+    return { released: true, purgedFromGlobal };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
-    return { released: false, reason: `falha ao resetar msgs: ${msg}` };
+    return { released: false, reason: `falha ao resetar msgs: ${msg}`, purgedFromGlobal };
   }
+}
+
+/**
+ * Verifica se uma MsgModel do MsgStore global pertence a uma conversa.
+ * Compara `id.remote` (o Wid do chat no MsgKey) e o `chatId` direto — evita
+ * `toString()` do id inteiro ao varrer centenas de milhares de modelos.
+ */
+function messageBelongsToChat(msg: MsgModelLike, chatId: string): boolean {
+  if (msg.chatId !== undefined && msg.chatId !== null && String(msg.chatId) === chatId) {
+    return true;
+  }
+  const remote = msg.id?.remote;
+  if (remote !== undefined && remote !== null) {
+    // Wid serializado: "5511999998888@c.us" (pode ser number/string/objeto).
+    if (String(remote) === chatId) return true;
+  }
+  return false;
 }
 
 // Verifica, via Store interno do WhatsApp, se a mensagem de texto recém-enviada

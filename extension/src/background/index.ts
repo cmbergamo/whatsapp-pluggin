@@ -555,9 +555,16 @@ async function runPerChatExport(
         const messages = await exporter.fetchChatMessages(chat, filter);
 
         // Libera as mensagens hidratadas desta conversa no renderer do
-        // WhatsApp (fire-and-forget): sem isso, o histórico de cada chat
-        // exportado fica retido no MsgStore e a aba estoura memória.
-        void sendToWhatsAppTab('WPP_RELEASE_CHAT', { chatId: chat.id }).catch(() => {});
+        // WhatsApp ANTES do próximo chat (backpressure de memória): sem
+        // isso, o histórico de cada chat exportado fica retido no MsgStore
+        // e a aba estoura memória. await + log — não fire-and-forget, para
+        // garantir que a memória é devolvida antes de continuar.
+        try {
+          await sendToWhatsAppTab('WPP_RELEASE_CHAT', { chatId: chat.id });
+        } catch (relErr: unknown) {
+          const relMsg = relErr instanceof Error ? relErr.message : String(relErr);
+          console.warn(`[Background] WPP_RELEASE_CHAT falhou para ${chatLabel}: ${relMsg}`);
+        }
 
         const fileBase = `whatsapp-${sanitizeExportFileName(chatLabel)}-${timestamp}`;
 
