@@ -129,5 +129,7 @@ Ao realizar qualquer alteração, execute em sequência:
 | `extension/src/content/browser-automator.ts` | Manipulação DOM de cliques e digitação humana | Nunca digitar sem confirmar o destinatário com `isChatOpen`. |
 | `extension/src/background/humanizer.ts` | Fila com prioridade e rate limiting anti-ban | Mensagens `priority: 'high'` devem ter envio imediato sem `sleep` duplicado. |
 | `extension/src/background/exporter.ts` | Exportação de histórico para JSON e SQLite WASM | Manter o schema das tabelas e a View `v_faq_turnos`. |
+| `extension/src/background/index.ts` | Service worker: orquestração, fila e loop de exportação (`runPerChatExport`) | Nunca acumular dataset global; um chat por vez com `WPP_RELEASE_CHAT` (Regra 10). |
+| `extension/src/offscreen/offscreen.ts` | Offscreen document: downloads via Blob URL (Regra 10) | Não usar `data:` URL no SW; sempre revogar a Blob URL após o download e aguardar conclusão (backpressure). |
 | `extension/src/popup/popup.ts` | Interface gráfica do usuário | Sempre expor botões de ação e diagnósticos com texto copiável. |
 | `extension/vite.config.ts` | Bundler do projeto | Manter o plugin `buildContentScriptsPlugin` com `esbuild` em formato `iife`. |
