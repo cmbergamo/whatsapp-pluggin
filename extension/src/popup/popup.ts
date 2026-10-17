@@ -33,6 +33,10 @@ const errorMessageDetail = document.getElementById('error-message-detail') as HT
 const btnCopyError = document.getElementById('btn-copy-error') as HTMLButtonElement;
 const btnDownloadLog = document.getElementById('btn-download-log') as HTMLButtonElement;
 
+// Indicador de Permissões de Exportação
+const permsStatusDot = document.getElementById('perms-status-dot') as HTMLElement;
+const permsStatusText = document.getElementById('perms-status-text') as HTMLElement;
+
 // Abas
 const tabBtnDashboard = document.getElementById('tab-btn-dashboard') as HTMLButtonElement;
 const tabBtnIntegration = document.getElementById('tab-btn-integration') as HTMLButtonElement;
@@ -505,6 +509,36 @@ async function loadStoredSettings(): Promise<void> {
 loadStoredSettings();
 void refreshStatus();
 
+// Mostra o estado real das permissões de exportação — se `downloads` não foi
+// concedida, `chrome.downloads` é undefined e o Chrome mostra o prompt de
+// "vários arquivos" (ou o download falha). Indicar isso na UI elimina a
+// ambiguidade de "está pedindo autorização".
+async function refreshExportPermissions(): Promise<void> {
+  try {
+    const perms = await chrome.permissions.getAll();
+    const active = new Set(perms.permissions ?? []);
+    const downloadsOk = active.has('downloads') && typeof chrome.downloads?.download === 'function';
+    const offscreenOk = active.has('offscreen') && typeof chrome.offscreen?.createDocument === 'function';
+
+    if (downloadsOk && offscreenOk) {
+      permsStatusDot.className = 'w-2 h-2 rounded-full bg-emerald-400';
+      permsStatusText.textContent = 'Permissões OK (downloads + offscreen)';
+    } else if (downloadsOk) {
+      // Downloads funciona (obrigatório); offscreen ausente → fallback data: URL.
+      permsStatusDot.className = 'w-2 h-2 rounded-full bg-amber-400';
+      permsStatusText.textContent = 'Permissão "offscreen" ausente — recarregue a extensão em chrome://extensions';
+    } else {
+      permsStatusDot.className = 'w-2 h-2 rounded-full bg-red-500';
+      permsStatusText.textContent =
+        'Permissão "downloads" NÃO concedida — remova e recarregue a extensão (extension/dist)';
+    }
+  } catch {
+    permsStatusDot.className = 'w-2 h-2 rounded-full bg-slate-500';
+    permsStatusText.textContent = 'Não foi possível verificar as permissões';
+  }
+}
+void refreshExportPermissions();
+
 // Se uma exportação está em andamento (popup foi fechado e reaberto),
 // readapta a UI em vez de mostrar os botões prontos.
 void chrome.runtime
@@ -538,4 +572,5 @@ void chrome.runtime
   .catch(() => {});
 setInterval(() => {
   void refreshStatus();
+  void refreshExportPermissions();
 }, 1500);
