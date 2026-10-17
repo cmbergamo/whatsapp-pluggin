@@ -124,12 +124,31 @@ async function ensureOffscreenDocument(): Promise<void> {
 let offscreenUnavailable = false;
 
 /**
+ * Garante que a API `chrome.downloads` está disponível. Ela só existe quando
+ * a permissão `downloads` foi CONCEDIDA à extensão em execução — se o
+ * manifest ativo é o antigo (sem a permissão), `chrome.downloads` é
+ * `undefined` e `chrome.downloads.download` lança "Cannot read properties of
+ * undefined (reading 'download')". Lança erro instrutivo em vez de TypeError
+ * obscura.
+ */
+function assertDownloadsAvailable(): void {
+  if (!chrome.downloads || typeof chrome.downloads.download !== 'function') {
+    throw new Error(
+      'API de downloads indisponível (permissão "downloads" não concedida à extensão em execução). ' +
+        'Abra chrome://extensions, REMOVA a extensão e carregue de novo (extension/dist) — ' +
+        'um simples reload NÃO concede permissões novas.'
+    );
+  }
+}
+
+/**
  * Fallback quando o offscreen document não existe: `data:` URL direto do SW
  * com BACKPRESSURE — espera o download CONCLUIR antes de retornar, então só
  * 1 arquivo em voo por vez e a string não acumula. Pior que o offscreen
  * (pico de ~3x o tamanho do arquivo em memória), mas evita falhar tudo.
  */
 async function downloadViaDataUrl(bytes: Uint8Array, mime: string, filename: string): Promise<void> {
+  assertDownloadsAvailable();
   const base64 = uint8ToBase64(bytes);
   const url = `data:${mime};base64,${base64}`;
 
@@ -175,9 +194,9 @@ async function downloadFile(bytes: Uint8Array, mime: string, filename: string): 
     await downloadViaOffscreen(bytes, mime, filename);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
-    // Erros de offscreen indisponível → marca e usa fallback; erros do
-    // download em si (ex: interrompido) → propaga para o catch do chat.
-    if (/offscreen|createDocument|hasDocument|Permissão/i.test(msg)) {
+    // Erros de offscreen/downloads indisponível → marca e usa fallback;
+    // erros do download em si (ex: interrompido) → propaga para o catch do chat.
+    if (/offscreen|createDocument|hasDocument|permissão|downloads?\s|reading 'download'/i.test(msg)) {
       console.warn(`[Background] Offscreen indisponível (${msg}); usando data: URL como fallback.`);
       offscreenUnavailable = true;
       return downloadViaDataUrl(bytes, mime, filename);
@@ -615,6 +634,20 @@ async function runPerChatExport(
 ): Promise<void> {
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const totalChats = chats.length;
+
+  // Fail-fast: se a API de downloads não existe, não tem como entregar os
+  // arquivos — aborta com UMA mensagem clara em vez de 522 falhas idênticas.
+  try {
+    assertDownloadsAvailable();
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    exportRunState.running = false;
+    exportRunState.failures = [msg];
+    exportRunState.percent = 100;
+    exportRunState.currentChatName = `Exportação abortada: ${msg}`;
+    broadcastExportProgress(true);
+    return;
+  }
 
   try {
     for (let i = 0; i < totalChats; i++) {

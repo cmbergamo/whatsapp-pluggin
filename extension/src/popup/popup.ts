@@ -412,13 +412,13 @@ async function handleExport(format: 'json' | 'sqlite'): Promise<void> {
     // backpressure — avisamos, mas deixamos exportar.
     const perms = await chrome.permissions.getAll();
     const active = new Set(perms.permissions ?? []);
-    if (!active.has('downloads')) {
+    if (!active.has('downloads') || typeof chrome.downloads?.download !== 'function') {
       throw new Error(
-        'Permissão "downloads" não ativa. Abra chrome://extensions, remova a extensão antiga e clique em ' +
-          '"Carregar sem compactação" selecionando a pasta extension/dist (novas permissões exigem recarga completa).'
+        'Permissão "downloads" não ativa (API indisponível). Abra chrome://extensions, remova a extensão antiga e clique em ' +
+          '"Carregar sem compactação" selecionando a pasta extension/dist (novas permissões exigem recarga completa — um reload NÃO basta).'
       );
     }
-    if (!active.has('offscreen')) {
+    if (!active.has('offscreen') || typeof chrome.offscreen?.createDocument !== 'function') {
       console.warn('[Popup] Permissão "offscreen" ausente; downloads usarão data: URL (mais lento, mais memória).');
     }
 
