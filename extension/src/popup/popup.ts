@@ -521,8 +521,11 @@ async function refreshExportPermissions(): Promise<void> {
     const offscreenOk = active.has('offscreen') && typeof chrome.offscreen?.createDocument === 'function';
 
     if (downloadsOk && offscreenOk) {
+      // Tudo OK, mas o usuário ainda pode ver o prompt se a extensão foi
+      // bloqueada em chrome://settings/content/automaticDownloads.
       permsStatusDot.className = 'w-2 h-2 rounded-full bg-emerald-400';
-      permsStatusText.textContent = 'Permissões OK (downloads + offscreen)';
+      permsStatusText.textContent =
+        'Permissões OK. Se ainda pedir para baixar: chrome://settings/content/automaticDownloads → permita a extensão';
     } else if (downloadsOk) {
       // Downloads funciona (obrigatório); offscreen ausente → fallback data: URL.
       permsStatusDot.className = 'w-2 h-2 rounded-full bg-amber-400';
