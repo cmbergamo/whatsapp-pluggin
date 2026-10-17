@@ -328,17 +328,20 @@ async function handleExport(format: 'json' | 'sqlite'): Promise<void> {
   btnExportSqlite.disabled = true;
 
   try {
-    // Diagnóstico amigável: sem a permissão "downloads" no manifest ATIVO, o
-    // Chrome bloqueia downloads múltiplos ("Este site deseja baixar vários
-    // arquivos?") e o popup precisa ficar confirmando. A permissão existe no
-    // código novo — se estiver ausente aqui, a extensão em execução é a
-    // antiga (manifest não recarregado).
-    const hasDownloadsPermission = await chrome.permissions.contains({ permissions: ['downloads'] });
-    if (!hasDownloadsPermission) {
+    // Diagnóstico amigável antes de iniciar. A permissão "downloads" é
+    // obrigatória (sem ela nem o fallback de download funciona). A "offscreen"
+    // é preferencial: se ausente, o background cai para `data:` URL com
+    // backpressure — avisamos, mas deixamos exportar.
+    const perms = await chrome.permissions.getAll();
+    const active = new Set(perms.permissions ?? []);
+    if (!active.has('downloads')) {
       throw new Error(
         'Permissão "downloads" não ativa. Abra chrome://extensions, remova a extensão antiga e clique em ' +
-          '"Carregar sem compactação" selecionando a pasta extension/dist (a nova permissão exige recarga completa).'
+          '"Carregar sem compactação" selecionando a pasta extension/dist (novas permissões exigem recarga completa).'
       );
+    }
+    if (!active.has('offscreen')) {
+      console.warn('[Popup] Permissão "offscreen" ausente; downloads usarão data: URL (mais lento, mais memória).');
     }
 
     const res = await chrome.runtime.sendMessage({
@@ -376,6 +379,12 @@ chrome.runtime.onMessage.addListener((msg: unknown) => {
     btnExportJson.disabled = false;
     btnExportSqlite.disabled = false;
     if (p.failures && p.failures.length > 0) {
+      // Mostra os motivos na própria barra (diagnóstico imediato), não só
+      // na caixa de erro — "0 arquivo(s), N falhas" sem motivo nenhum é
+      // indistinguível de um bug.
+      const reasons = p.failures.slice(0, 3).join(' | ');
+      const more = p.failures.length > 3 ? ` (+${p.failures.length - 3} demais)` : '';
+      exportStatusText.textContent = `${p.currentChatName} → ${reasons}${more}`;
       errorBox.classList.remove('hidden');
       errorMessageDetail.textContent = `Conversas que falharam na exportação:\n${p.failures.join('\n')}`;
     }

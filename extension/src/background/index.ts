@@ -119,6 +119,73 @@ async function ensureOffscreenDocument(): Promise<void> {
   });
 }
 
+// Cacheia que o offscreen document está indisponível (permissão ausente ou
+// erro de criação) para não tentar recriá-lo a cada conversa.
+let offscreenUnavailable = false;
+
+/**
+ * Fallback quando o offscreen document não existe: `data:` URL direto do SW
+ * com BACKPRESSURE — espera o download CONCLUIR antes de retornar, então só
+ * 1 arquivo em voo por vez e a string não acumula. Pior que o offscreen
+ * (pico de ~3x o tamanho do arquivo em memória), mas evita falhar tudo.
+ */
+async function downloadViaDataUrl(bytes: Uint8Array, mime: string, filename: string): Promise<void> {
+  const base64 = uint8ToBase64(bytes);
+  const url = `data:${mime};base64,${base64}`;
+
+  const downloadId = await chrome.downloads.download({ url, filename, saveAs: false });
+
+  await new Promise<void>((resolveDownload, rejectDownload) => {
+    const timeout = setTimeout(() => {
+      chrome.downloads.onChanged.removeListener(listener);
+      // Não falha o chat por timeout do completion: o download já foi
+      // iniciado; só avisamos no log.
+      console.warn(`[Background] Timeout aguardando completion de ${filename}; seguindo.`);
+      resolveDownload();
+    }, 5 * 60 * 1000);
+
+    const listener = (delta: chrome.downloads.DownloadDelta): void => {
+      if (delta.id !== downloadId) return;
+      const state = delta.state?.current;
+      if (state === 'complete' || state === 'interrupted') {
+        clearTimeout(timeout);
+        chrome.downloads.onChanged.removeListener(listener);
+        if (state === 'interrupted') {
+          rejectDownload(new Error(`Download de ${filename} interrompido pelo navegador`));
+        } else {
+          resolveDownload();
+        }
+      }
+    };
+    chrome.downloads.onChanged.addListener(listener);
+  });
+}
+
+/**
+ * Baixa um arquivo da exportação garantindo backpressure (1 arquivo em voo).
+ * Prefere o offscreen document (Blob URL, sem pico de memória); se o
+ * offscreen estiver indisponível (permissão ausente/erro de criação), cai
+ * para `data:` URL com backpressure em vez de falhar todas as conversas.
+ */
+async function downloadFile(bytes: Uint8Array, mime: string, filename: string): Promise<void> {
+  if (offscreenUnavailable) {
+    return downloadViaDataUrl(bytes, mime, filename);
+  }
+  try {
+    await downloadViaOffscreen(bytes, mime, filename);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Erros de offscreen indisponível → marca e usa fallback; erros do
+    // download em si (ex: interrompido) → propaga para o catch do chat.
+    if (/offscreen|createDocument|hasDocument|Permissão/i.test(msg)) {
+      console.warn(`[Background] Offscreen indisponível (${msg}); usando data: URL como fallback.`);
+      offscreenUnavailable = true;
+      return downloadViaDataUrl(bytes, mime, filename);
+    }
+    throw err;
+  }
+}
+
 /**
  * Envia os bytes ao offscreen document e aguarda o download CONCLUIR antes de
  * retornar (backpressure): no máximo 1 arquivo em voo por vez, e a memória do
@@ -570,11 +637,11 @@ async function runPerChatExport(
 
         if (format === 'sqlite') {
           const binary = await exporter.generateSqliteDatabase([chat], messages);
-          await downloadViaOffscreen(binary, 'application/x-sqlite3', `${fileBase}.sqlite`);
+          await downloadFile(binary, 'application/x-sqlite3', `${fileBase}.sqlite`);
         } else {
           const json = exporter.generateJsonDataset([chat], messages, filter);
           const bytes = new TextEncoder().encode(JSON.stringify(json, null, 2));
-          await downloadViaOffscreen(bytes, 'application/json', `${fileBase}.json`);
+          await downloadFile(bytes, 'application/json', `${fileBase}.json`);
         }
 
         exportRunState.exportedFiles += 1;
