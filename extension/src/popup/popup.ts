@@ -31,6 +31,7 @@ const btnEmergencyPause = document.getElementById('btn-emergency-pause') as HTML
 const errorBox = document.getElementById('error-box') as HTMLElement;
 const errorMessageDetail = document.getElementById('error-message-detail') as HTMLElement;
 const btnCopyError = document.getElementById('btn-copy-error') as HTMLButtonElement;
+const btnDownloadLog = document.getElementById('btn-download-log') as HTMLButtonElement;
 
 // Abas
 const tabBtnDashboard = document.getElementById('tab-btn-dashboard') as HTMLButtonElement;
@@ -200,14 +201,91 @@ async function refreshStatus(): Promise<void> {
 // Botão Copiar Erro
 btnCopyError.addEventListener('click', async () => {
   const text = errorMessageDetail.textContent || '';
-  if (text) {
+  if (!text) return;
+
+  // navigator.clipboard falha em popups de extensão quando o foco muda;
+  // fallback com textarea + execCommand é confiável em qualquer contexto.
+  try {
     await navigator.clipboard.writeText(text);
-    const orig = btnCopyError.textContent;
-    btnCopyError.textContent = '✓ Copiado!';
-    setTimeout(() => {
-      btnCopyError.textContent = orig;
-    }, 2000);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+    } finally {
+      ta.remove();
+    }
   }
+
+  const orig = btnCopyError.textContent;
+  btnCopyError.textContent = '✓ Copiado!';
+  setTimeout(() => {
+    btnCopyError.textContent = orig;
+  }, 2000);
+});
+
+// Registro persistido da última exportação (chrome.storage.local). O storage
+// é fronteira externa: normalizamos em vez de castar a forma.
+interface LastExportRecord {
+  failures: string[];
+  exportedFiles: number;
+  totalChats: number;
+  format: string;
+  finishedAt: string;
+}
+
+function toLastExportRecord(raw: unknown): LastExportRecord | null {
+  if (raw === null || typeof raw !== 'object') return null;
+  const failures = 'failures' in raw && Array.isArray(raw.failures)
+    ? raw.failures.filter((f): f is string => typeof f === 'string')
+    : [];
+  const exportedFiles = 'exportedFiles' in raw && typeof raw.exportedFiles === 'number' ? raw.exportedFiles : 0;
+  const totalChats = 'totalChats' in raw && typeof raw.totalChats === 'number' ? raw.totalChats : 0;
+  const format = 'format' in raw && typeof raw.format === 'string' ? raw.format : 'n/d';
+  const finishedAt = 'finishedAt' in raw && typeof raw.finishedAt === 'string' ? raw.finishedAt : '';
+  return { failures, exportedFiles, totalChats, format, finishedAt };
+}
+
+// Botão Baixar Log: gera um .txt com o diagnóstico completo da última
+// exportação (inclui falhas persistidas no storage, que sobrevivem ao
+// fechamento do popup). Confiável mesmo quando o clipboard falha.
+btnDownloadLog.addEventListener('click', async () => {
+  const stored = await chrome.storage.local.get('lastExport');
+  const lastExport = toLastExportRecord('lastExport' in stored ? stored.lastExport : undefined);
+
+  const lines: string[] = [];
+  lines.push(`WA Bridge - Log de exportação (${new Date().toISOString()})`);
+  if (lastExport) {
+    lines.push(`Formato: ${lastExport.format}`);
+    lines.push(`Conversas: ${lastExport.totalChats} | Arquivos: ${lastExport.exportedFiles} | Falhas: ${lastExport.failures.length}`);
+    if (lastExport.finishedAt) lines.push(`Concluído em: ${lastExport.finishedAt}`);
+    if (lastExport.failures.length) {
+      lines.push('', '--- Falhas ---');
+      lines.push(...lastExport.failures);
+    }
+  } else {
+    lines.push('(Nenhuma exportação concluída registrada no storage)');
+  }
+  const vis = errorMessageDetail.textContent?.trim();
+  if (vis) lines.push('', '--- Visível no popup ---', vis);
+
+  const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `wa-bridge-export-log-${Date.now()}.txt`;
+  a.click();
+  URL.revokeObjectURL(url);
+
+  const orig = btnDownloadLog.textContent;
+  btnDownloadLog.textContent = '✓ Baixado!';
+  setTimeout(() => {
+    btnDownloadLog.textContent = orig;
+  }, 2000);
 });
 
 // Botões da Fila
@@ -441,7 +519,21 @@ void chrome.runtime
       exportProgressBar.style.width = `${percent}%`;
       btnExportJson.disabled = true;
       btnExportSqlite.disabled = true;
+      return;
     }
+
+    // Sem export em andamento: recupera o log da última exportação do
+    // storage, para que falhas sobrevivam ao fechamento do popup.
+    void chrome.storage.local.get('lastExport').then((stored: unknown) => {
+      const raw = stored && typeof stored === 'object' && 'lastExport' in stored ? stored.lastExport : undefined;
+      const last = toLastExportRecord(raw);
+      if (last && last.failures.length > 0) {
+        errorBox.classList.remove('hidden');
+        errorMessageDetail.textContent =
+          `Última exportação: ${last.exportedFiles} arquivo(s), ${last.failures.length} falha(s).\n\n` +
+          last.failures.join('\n');
+      }
+    }).catch(() => {});
   })
   .catch(() => {});
 setInterval(() => {

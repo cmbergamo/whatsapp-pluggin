@@ -592,6 +592,14 @@ function broadcastExportProgress(done = false): void {
   }).catch(() => {
     // Popup fechado: exportação segue mesmo assim.
   });
+
+  // Persiste o resultado no storage: se o popup fechar (ou o clipboard
+  // falhar), o log sobrevive e pode ser recuperado/baixado ao reabrir.
+  if (done) {
+    void chrome.storage.local.set({
+      lastExport: { ...exportRunState, finishedAt: new Date().toISOString() }
+    });
+  }
 }
 
 /**
