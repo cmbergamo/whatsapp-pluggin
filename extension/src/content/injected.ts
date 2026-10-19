@@ -17,6 +17,9 @@ if (window.__WA_BRIDGE_MAIN_LOADED__) {
   console.warn('[WA-Bridge-Main] Já inicializado; abortando re-injeção.');
 } else {
   window.__WA_BRIDGE_MAIN_LOADED__ = true;
+  // Banner de versão na PRIMEIRA linha: garante que o build carregado na aba
+  // é o mais recente (vs. dist stale após reload parcial da extensão).
+  console.info('[WA-Bridge] v1.0.1 (build ' + new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC)');
   boot();
 }
 
@@ -1038,7 +1041,17 @@ function boot(): void {
         if (!p || !p.chatId) {
           throw new Error('chatId é obrigatório para buscar mensagens');
         }
-        const count = Math.min(200, Math.max(1, Number(p.count) || 50));
+        // WPP.chat.getMessages NÃO é read-only: internamente instancia e
+        // inicializa MsgModels do lote inteiro ($MsgImpl.initialize -> addMsg
+        // -> notifyMsgsAsync, confirmado em stack trace). Com count=100 num
+        // chat gatilho, UMA chamada inflou 1.9GB de heap. Reduz o lote
+        // conforme a pressão de memória do renderer: mais chamadas, cada
+        // uma barata; o dedupe por id do exporter cobre a repetição.
+        const memNow = performance.memory;
+        const heapPct = memNow && memNow.jsHeapSizeLimit > 0
+          ? memNow.usedJSHeapSize / memNow.jsHeapSizeLimit
+          : 0;
+        const pageSize = heapPct > 0.3 ? 10 : 25;
         const chat = getWppChat();
         const getMessagesFn = chat?.getMessages?.bind(chat);
         if (typeof getMessagesFn !== 'function') {
@@ -1047,7 +1060,7 @@ function boot(): void {
 
         const fetchPage = async (): Promise<unknown> =>
           getMessagesFn(p.chatId, {
-            count,
+            count: pageSize,
             direction: 'before',
             id: p.before
           });
@@ -1067,7 +1080,7 @@ function boot(): void {
         // com incrementalmente menos dados por round.
         const hydrationDeadline = Date.now() + 12000;
         let rounds = 0;
-        while (pageLen(rawMsgs) < count && rounds < 3 && Date.now() < hydrationDeadline) {
+        while (pageLen(rawMsgs) < pageSize && rounds < 3 && Date.now() < hydrationDeadline) {
           rounds += 1;
           const hydrated = await hydrateEarlierMsgs(p.chatId);
           if (hydrated <= 0) break; // sem histórico restante ou API indisponível
