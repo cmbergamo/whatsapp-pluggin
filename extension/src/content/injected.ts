@@ -250,6 +250,43 @@ function getWppDiagnostics(): string {
 }
 
 // ---------------------------------------------------------------------------
+// Telemetria de memória do renderer (diagnóstico de Out of Memory)
+// ---------------------------------------------------------------------------
+// `performance.memory` é Chromium-only e não-standard, mas é a única forma de
+// observar o heap JS da aba (COOP/COEP impede medir de fora). Logamos nos
+// marcos da exportação: hidratação e liberação. Se `usedJSHeapSize` cresce
+// página após página sem cair no release, temos retenção confirmada — em vez
+// de chutar causa.
+
+interface PerfMemory {
+  usedJSHeapSize: number;
+  totalJSHeapSize: number;
+  jsHeapSizeLimit: number;
+}
+
+// Chromium-only, não-standard (sem tipo no lib.dom): declaramos aqui.
+declare global {
+  interface Performance {
+    memory?: PerfMemory;
+  }
+}
+
+function heapSnapshot(label: string, chatId?: string): void {
+  const mem = performance.memory;
+  if (!mem) return; // Firefox/Safari: sem telemetria
+
+  const mb = Math.round(mem.usedJSHeapSize / 1048576);
+  const totalMb = Math.round(mem.totalJSHeapSize / 1048576);
+  const limitMb = Math.round(mem.jsHeapSizeLimit / 1048576);
+  const pct = limitMb > 0 ? Math.round((mem.usedJSHeapSize / mem.jsHeapSizeLimit) * 100) : 0;
+  const scope = chatId ? ` [${chatId.slice(0, 20)}]` : '';
+  console.info(
+    `[WA-Bridge-Mem] ${label}${scope}: heap usado=${mb}MB, alocado=${totalMb}MB, ` +
+      `limite=${limitMb}MB (${pct}% do limite)`
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Hidratação de histórico antigo
 // ---------------------------------------------------------------------------
 // O WhatsApp Web só mantém em memória (MsgStore) as mensagens que já foram
@@ -296,7 +333,12 @@ function countLoadedMsgs(chat: ChatModelLike): number {
  * Não lança: falhas de API/rede encerram a rodada sem derrubar a exportação.
  * Limitada por rodadas E por prazo (`deadlineMs`): chat pesado devolve o que
  * já tem e o exporter tenta de novo (retry), em vez de estourar o timeout.
+ *
+ * Budget de hidratação por chatId: chamadas consecutivas sem nenhuma
+ * mensagem nova carregada. Zerado quando o chat traz algo.
  */
+const hydrationZeroGain = new Map<string, number>();
+
 async function hydrateEarlierMsgs(
   chatId: string,
   maxRounds = 12,
@@ -305,8 +347,30 @@ async function hydrateEarlierMsgs(
   const chat = resolveChatModel(chatId);
   if (!chat) return 0;
 
+  // Budget por chat: se N chamadas seguidas de hidratação não trouxerem
+  // NENHUMA mensagem nova, o histórico deste chat está inacessível pela API
+  // (loadEarlierMsgs aloca/decomprime lotes sem incrementar o store contável
+  // — observado: heap 230MB→4GB com +0 msgs em cada round). Desiste do
+  // histórico e segue a exportação; sem isso o retry do exporter repete a
+  // hidratação cara até estourar o heap da aba (Out of Memory).
+  let zeroGainRounds = hydrationZeroGain.get(chatId) ?? 0;
+
+  // Guarda de heap: acima de 60% do limite do renderer, nenhuma tentativa
+  // nova de hidratação. O GC já não recupera e o próximo load derruba a aba.
+  const mem = performance.memory;
+  if (mem && mem.usedJSHeapSize > mem.jsHeapSizeLimit * 0.6) {
+    console.warn(
+      `[WA-Bridge-Main] Heap em ${Math.round((mem.usedJSHeapSize / mem.jsHeapSizeLimit) * 100)}% do limite; ` +
+        `hidratação suspensa para ${chatId}.`
+    );
+    if (chat.msgs?.msgLoadState) chat.msgs.msgLoadState.noEarlierMsgs = true;
+    return 0;
+  }
+
+  heapSnapshot('hidratação: início', chatId);
   const startedAt = Date.now();
   let totalLoaded = 0;
+  let waitingForLoad = 0;
 
   for (let round = 0; round < maxRounds; round++) {
     if (Date.now() - startedAt > deadlineMs) {
@@ -318,9 +382,19 @@ async function hydrateEarlierMsgs(
     const state = chat.msgs?.msgLoadState;
     if (state?.noEarlierMsgs) break; // não há mais histórico disponível
     if (state?.isLoadingEarlierMsgs) {
+      waitingForLoad += 1;
+      if (waitingForLoad > 15) {
+        // ~1.8s esperando outro load: este chat está em carga contínua.
+        // Desiste — o WhatsApp pode estar descomprimindo lote no background
+        // e cada nova chamada só empilha memória (crash observado: +0 msgs
+        // por round com heap crescendo até 4GB).
+        console.warn(`[WA-Bridge-Main] ${chatId}: load em andamento não conclui; hidratação abortada.`);
+        break;
+      }
       await new Promise((r) => setTimeout(r, 120));
       continue; // outro load em andamento: só espera e reavalia
     }
+    waitingForLoad = 0;
 
     const before = countLoadedMsgs(chat);
     if (before === 0 && typeof chat.loadRecentMsgs === 'function') {
@@ -339,7 +413,14 @@ async function hydrateEarlierMsgs(
     }
 
     if (typeof chat.loadEarlierMsgs !== 'function') {
-      console.warn('[WA-Bridge-Main] ChatModel.loadEarlierMsgs indisponível');
+      // Marca o estado para o handler WPP_GET_MESSAGES: sem essa API não há
+      // como hidratar mais, e a ausência NÃO significa histórico esgotado —
+      // mas repetir a chamada só gera loop (página parcial -> retry infinito
+      // no exporter -> pico de memória no renderer -> Out of Memory).
+      if (chat.msgs?.msgLoadState) {
+        chat.msgs.msgLoadState.noEarlierMsgs = true;
+      }
+      console.warn('[WA-Bridge-Main] ChatModel.loadEarlierMsgs indisponível; export segue com o store local');
       break;
     }
 
@@ -354,6 +435,24 @@ async function hydrateEarlierMsgs(
     const after = countLoadedMsgs(chat);
     if (after <= before) break; // sem progresso -> fim do histórico
     totalLoaded += after - before;
+  }
+
+  heapSnapshot(`hidratação: fim (+${totalLoaded} msgs)`, chatId);
+
+  if (totalLoaded > 0) {
+    hydrationZeroGain.delete(chatId);
+  } else {
+    zeroGainRounds += 1;
+    hydrationZeroGain.set(chatId, zeroGainRounds);
+    if (zeroGainRounds >= 4) {
+      // 4 chamadas sem ganho nenhum: desiste do histórico deste chat.
+      if (chat.msgs?.msgLoadState) chat.msgs.msgLoadState.noEarlierMsgs = true;
+      hydrationZeroGain.delete(chatId);
+      console.warn(
+        `[WA-Bridge-Main] Hidratação de ${chatId} sem progresso em 4 tentativas; ` +
+          'histórico marcado como inacessível para esta sessão.'
+      );
+    }
   }
 
   return totalLoaded;
@@ -419,6 +518,30 @@ function releaseChatMsgs(chatId: string): { released: boolean; reason?: string; 
     // WhatsApp reidrata do IndexedDB sob demanda quando o chat for aberto.
     chat.msgs?.reset?.();
     state?.reset?.();
+
+    // 3) Cache de blobs de mídia: o WhatsApp Web retém os blobs (imagem/
+    // áudio/vídeo) das mensagens hidratadas em cache próprio, separado do
+    // MsgStore. Sem esta purga, exportar centenas de chats acumula blobs
+    // até estourar o heap (crash determinístico sempre no mesmo chat N).
+    let mediaPurged = false;
+    const mediaCacheCandidate = resolveWpp()?.whatsapp?.MediaBlobCache;
+    // Cast nomeado: MediaBlobCache é estrutura interna do WA sem tipos
+    // públicos; só duas assinaturas de método nos interessam (clear/remove).
+    const mediaCache = mediaCacheCandidate as
+      | { clear?: () => void; remove?: (m: unknown) => void }
+      | undefined;
+    if (mediaCache && typeof mediaCache.clear === 'function') {
+      try {
+        mediaCache.clear();
+        mediaPurged = true;
+      } catch (err: unknown) {
+        console.warn('[WA-Bridge-Main] Falha ao limpar MediaBlobCache:', err);
+      }
+    }
+
+    heapSnapshot(
+      `release ${chatId.slice(0, 20)} (global=${purgedFromGlobal}, mídia=${mediaPurged ? 'ok' : 'n/d'})`
+    );
     return { released: true, purgedFromGlobal };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -896,13 +1019,16 @@ function boot(): void {
 
         // A página veiu vazia/parcial porque o MsgStore não tem mensagens
         // suficientes antes da âncora. Força o WhatsApp a carregar mais do
-        // IndexedDB (histórico antigo) e tenta de novo, até completar a
-        // página ou esgotar o histórico da conversa. Limitado por prazo
-        // (60s) para não estourar o timeout de 120s da chamada: se não
-        // der tempo, devolve o que tem e o exporter tenta novamente.
-        const hydrationDeadline = Date.now() + 60000;
+        // IndexedDB (histórico antigo) e tenta de novo — mas com teto
+        // CURTO (3 rodadas, 12s): cada hydrateEarlierMsgs carrega rodadas
+        // inteiras de histórico no renderer. Esperar 60s por página esvazia
+        // a quota de memória da aba antes do releaseChatMsgs rodar (fim do
+        // chat) e derruba a aba com "Out of Memory" em histórico grande.
+        // O exporter repagina com a nova âncora, o que repete o processo
+        // com incrementalmente menos dados por round.
+        const hydrationDeadline = Date.now() + 12000;
         let rounds = 0;
-        while (pageLen(rawMsgs) < count && rounds < 6 && Date.now() < hydrationDeadline) {
+        while (pageLen(rawMsgs) < count && rounds < 3 && Date.now() < hydrationDeadline) {
           rounds += 1;
           const hydrated = await hydrateEarlierMsgs(p.chatId);
           if (hydrated <= 0) break; // sem histórico restante ou API indisponível

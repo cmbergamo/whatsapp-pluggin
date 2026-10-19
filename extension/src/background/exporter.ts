@@ -59,10 +59,11 @@ export class DatasetExporter {
    * único chat gigante (ex: grupo com 1M de mensagens) estourar a memória do
    * renderer do WhatsApp DURANTE a hidratação — antes de podermos liberar.
    * Ao atingir, a conversa é exportada parcialmente com aviso, em vez de
-   * derrubar a aba (Out of Memory). Não é um limite de negócio: contas
-   * normais ficam muito abaixo.
+   * derrubar a aba (Out of Memory). Não é um limite de negócio: 20k msgs
+   * ≈ o que um chat de uso intenso acumula e o que o renderer comporta
+   * hidratado sem degradar a página (limite prático observado nos crashes).
    */
-  private static readonly MAX_MESSAGES_PER_CHAT = 250000;
+  private static readonly MAX_MESSAGES_PER_CHAT = 20000;
 
   constructor(dataProvider: ExporterDataProvider) {
     this.dataProvider = dataProvider;

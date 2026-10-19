@@ -242,6 +242,23 @@ Este guia reúne o histórico completo de erros encontrados durante o desenvolvi
   - Se um experimento (OPFS, File System Access, etc.) não funcionar em 1 ciclo de debug, **reverter** para o pipeline comprovado e documentar — não acumular tentativas sobre tentativas.
 - **Lição 5 (escolha da `reason` do offscreen)**: use apenas a razão estritamente necessária (`BLOBS` para Blob URLs). Adicionar razões "por precaução" altera o contexto do documento e invalida o comportamento previamente validado.
 
+### 16. OOM Persistente: Hidratação que Consome Heap Sem Carregar Nada (+0 msgs → 4GB)
+
+- **Sintoma**: mesmo após o fluxo fragmentado (item 13) e a trava de `loadEarlierMsgs` indisponível, a exportação estoura o heap do renderer de forma **determinística no mesmo chat N**; os chats restantes saem só com metadata (`"messages": []`) porque o store foi destruído no crash. O usuário relatava "sempre para em 524 chats".
+- **Diagnóstico com telemetria** (`[WA-Bridge-Mem]` via `performance.memory` — única API viável: `measureUserAgentSpecificMemory` exige crossOriginIsolated/COOP-COEP que a aba do WA não tem; `chrome.processes` foi removida no MV3):
+  - Heap estável ~230MB por dezenas de chats, depois **subida de 20–40MB por round de hidratação** em chats específicos (ex.: `170527515795556@lid`), sempre com `+0 msgs` contabilizadas, até 4GB/91% do limite → crash.
+  - Causa: `loadEarlierMsgs` descomprime lotes do IndexedDB em background **sem incrementar o store contável** (`chat.msgs.length` não muda). O loop de retry (nosso, no exporter: `exhausted === false` → 3 tentativas; e o round interno de 12×8s) re-invoca a descompressão cara indefinidamente. Um round pode ficar preso em `isLoadingEarlierMsgs` para sempre.
+  - "Sempre o mesmo N" não era conteúdo do chat: era a soma cumulativa de retenção (media blobs incluídos) + o chat gatilho que desestabiliza. O número muda conforme o estado da sessão.
+- **Solução Aplicada** (`extension/src/content/injected.ts`):
+  1. **Budget por chat** (`hydrationZeroGain`): 4 chamadas de hidratação sem nenhuma msg nova → `noEarlierMsgs = true` (o handler devolve `exhausted: true` e o exporter para de retritar) e desiste do histórico daquele chat.
+  2. **Guarda de heap**: `usedJSHeapSize > 60% do jsHeapSizeLimit` → recusa toda hidratação nova (loga `Heap em N% do limite`).
+  3. **Espera limitada**: load em andamento que não conclui em ~15 espera de 120ms (~1.8s) aborta a rodada, em vez de esperar a descompressão infinita.
+  4. **Purga de mídia no release**: `MediaBlobCache.clear()` (best-effort) além de `MsgStore`/`chat.msgs` — blobs de mídia hidratada ficavam retidos chat a chat.
+  5. **Telemetria permanente**: `heapSnapshot()` no início/fim da hidratação e no release.
+- **Lição 6 (API interna sem contrato de custo)**: `loadEarlierMsgs` não dá nenhum sinal de progresso nem de falha — chamá-la de novo é grátis *aparentemente*, mas cada chamada pode custar dezenas de MB. **Toda retry de API interna do WA precisa de budget finito medido por efeito observável** (mensagens realmente carregadas), nunca por ausência de erro.
+- **Lição 7 (medir antes de chutar causa)**: "sempre para no 524" parecia bug de conteúdo/mídia de um chat específico; a telemetria de heap mostrou acúmulo + chat gatilho. Uma função de 15 linhas com `performance.memory` nos marcos (início/fim de hidratação, release) separou as três hipóteses em uma execução. Instrumentar cedo, ajustar limiares com dados.
+- **Verificação**: `npx tsc --noEmit` ✓; `npm run build` ✓; `node --test extension/test/exporter.test.mjs` ✓. Teste de campo pendente: exportação completa dos 524+ chats com os arquivos válidos e logs `Hidratação de X sem progresso em 4 tentativas` nos chats gatilho.
+
 ## 🩺 Checklist Rápido de Diagnóstico para o Desenvolvedor
 
 Se algo não estiver funcionando:
@@ -252,5 +269,7 @@ Se algo não estiver funcionando:
    - Sempre que rodar `npm run build`, acesse `chrome://extensions/` e clique no ícone de recarregar (🔄) no card da extensão. Em seguida, dê **um F5 na aba do WhatsApp Web**.
 3. **Consulte a caixa de erro do Popup**:
    - Abra o popup da extensão: se houver falha, a caixinha vermelha exibirá o erro exato acompanhado do botão **"📋 Copiar Erro"**.
+3.1. **Problema de memória/OOM na aba?**
+   - Console da aba do WhatsApp Web (F12): filtre por `[WA-Bridge-Mem]` — mostra heap usado/alocado/limite a cada hidratação e release. Heap subindo 20MB+ por round com `+0 msgs` = hidratação sem efeito (item 16).
 4. **Verifique os testes automatizados**:
    - Execute `npm test` no terminal para garantir que os motores de exportação SQLite e a suíte E2E estão 100% íntegros.
