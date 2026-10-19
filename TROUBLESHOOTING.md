@@ -209,6 +209,20 @@ Este guia reúne o histórico completo de erros encontrados durante o desenvolvi
   3. Loop no service worker + `data:` URL → sem popup frágil, mas o SW **não tem `URL.createObjectURL`** → base64 multiplicava cada arquivo por ~3x em strings e só liberava no completion → downloads pendurados re-estouravam a memória.
   4. **Solução final**: offscreen document com Blob URL + backpressure (1 arquivo em voo). Padrão correta para downloads de arquivo grande em MV3.
 - **Lição 3 (diagnóstico de permissões)**: quando uma extensão descompactada ganha permissão nova, o manifest em execução **não muda até remover e recarregar** — sintomas como "pede permissão para baixar" persistem mesmo com o código novo no disco. Verifique `chrome.permissions.contains()` em runtime para distinguir "código antigo rodando" de "código novo com problema".
+### 14. Chrome Pedindo Permissão ou Janela "Salvar Como" a Cada Download na Exportação
+
+- **Sintoma**: ao iniciar a exportação de várias conversas, o Chrome abre repetidamente a janela "Salvar como..." do sistema operacional a cada chat concluído ou bloqueia os downloads pedindo permissão de múltiplos arquivos, forçando o usuário a monitorar e aprovar manualmente.
+- **Causas Raízes**:
+  1. **Configuração "Perguntar onde salvar cada arquivo"**: em `chrome://settings/downloads`, se esta opção estiver ligada, o Chrome ignora `saveAs: false` da API `chrome.downloads` e força diálogo modal para cada arquivo baixado.
+  2. **Bloqueio de downloads automáticos em lote**: o Chrome protege contra spam de downloads em `chrome://settings/content/automaticDownloads` se a origem não estiver autorizada a baixar múltiplos arquivos em sequência.
+  3. **Conflito de nomes**: downloads sem `conflictAction: 'uniquify'` podem abrir prompt do SO se um arquivo de mesmo nome já existir no disco.
+  4. **Build desatualizado no navegador**: se a extensão foi atualizada no disco mas apenas recarregada pelo botão de reload, a permissão `"downloads"` pode não ter sido concedida pelo Chrome (exige remover e recarregar a extensão descompactada).
+- **Solução Aplicada**:
+  - Adicionado `conflictAction: 'uniquify'` nas chamadas `chrome.downloads.download()` em `extension/src/background/index.ts` e `extension/src/offscreen/offscreen.ts`.
+  - Atualizado popup (`popup.html` e `popup.ts`) com diagnóstico e guia claro apontando `chrome://settings/downloads` e `chrome://settings/content/automaticDownloads`.
+- **Lição**: a flag `saveAs: false` da API `chrome.downloads` é subordinada à configuração do usuário no Chrome. Para exportações autônomas em lote sem monitoramento humano, o navegador deve estar com a confirmação de diretório desativada.
+
+---
 
 ---
 

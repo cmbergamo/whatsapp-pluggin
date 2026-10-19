@@ -525,7 +525,7 @@ async function refreshExportPermissions(): Promise<void> {
       // bloqueada em chrome://settings/content/automaticDownloads.
       permsStatusDot.className = 'w-2 h-2 rounded-full bg-emerald-400';
       permsStatusText.textContent =
-        'Permissões OK. Se ainda pedir para baixar: chrome://settings/content/automaticDownloads → permita a extensão';
+        'Permissões OK. Sem confirmação: desative "Perguntar onde salvar" em chrome://settings/downloads';
     } else if (downloadsOk) {
       // Downloads funciona (obrigatório); offscreen ausente → fallback data: URL.
       permsStatusDot.className = 'w-2 h-2 rounded-full bg-amber-400';

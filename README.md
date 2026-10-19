@@ -135,6 +135,11 @@ npm run build
 5. Abra o WhatsApp Web (`https://web.whatsapp.com`) e efetue login com o QR Code.
 6. Clique no ícone da extensão para acessar todos os controles.
 
+> **💡 Dica para Exportação 100% Autônoma em Segundo Plano:**
+> Para o Chrome baixar todas as conversas sem abrir caixas de diálogo do Windows a cada chat:
+> - Em `chrome://settings/downloads`, desative a opção *"Perguntar onde salvar cada arquivo antes de fazer download"*.
+> - Em `chrome://settings/content/automaticDownloads`, selecione *"Os sites podem pedir para fazer o download de vários arquivos automaticamente"*.
+
 ---
 
 ## 🧪 Testes Automatizados

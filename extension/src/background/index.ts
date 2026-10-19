@@ -152,7 +152,7 @@ async function downloadViaDataUrl(bytes: Uint8Array, mime: string, filename: str
   const base64 = uint8ToBase64(bytes);
   const url = `data:${mime};base64,${base64}`;
 
-  const downloadId = await chrome.downloads.download({ url, filename, saveAs: false });
+  const downloadId = await chrome.downloads.download({ url, filename, saveAs: false, conflictAction: 'uniquify' });
 
   await new Promise<void>((resolveDownload, rejectDownload) => {
     const timeout = setTimeout(() => {

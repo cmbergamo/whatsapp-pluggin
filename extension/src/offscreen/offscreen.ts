@@ -47,7 +47,7 @@ chrome.runtime.onMessage.addListener((message: unknown) => {
     const blob = new Blob([bytes], { type: mime });
     const url = URL.createObjectURL(blob);
 
-    chrome.downloads.download({ url, filename, saveAs: false }, (downloadId) => {
+    chrome.downloads.download({ url, filename, saveAs: false, conflictAction: 'uniquify' }, (downloadId) => {
       if (chrome.runtime.lastError || downloadId === undefined) {
         URL.revokeObjectURL(url);
         toMessage({ correlationId, success: false, error: chrome.runtime.lastError?.message || 'Falha ao iniciar download' });
