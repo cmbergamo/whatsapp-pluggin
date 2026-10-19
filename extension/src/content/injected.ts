@@ -441,6 +441,10 @@ async function hydrateEarlierMsgs(
 
   if (totalLoaded > 0) {
     hydrationZeroGain.delete(chatId);
+    // Anexo do lote é async: espera concluir antes de responder a página,
+    // senão a contagem/página sai errada e a descompressão pendente fica
+    // rodando por cima da próxima página.
+    await waitForStoreQuiesce(chatId, 8000);
   } else {
     zeroGainRounds += 1;
     hydrationZeroGain.set(chatId, zeroGainRounds);
@@ -547,6 +551,41 @@ function releaseChatMsgs(chatId: string): { released: boolean; reason?: string; 
     const msg = err instanceof Error ? err.message : String(err);
     return { released: false, reason: `falha ao resetar msgs: ${msg}`, purgedFromGlobal };
   }
+}
+
+/**
+ * Espera o WhatsApp concluir cargas de mensagens em background.
+ *
+ * loadEarlierMsgs é ASSÍNCRONO por fora: a descompressão do lote roda em
+ * task própria e só ANEXA as msgs ao MsgStore (e incrementa os contadores)
+ * quando termina. Observado em log: heap salta 387MB→2198MB ENTRE o release
+ * de um chat e o início do próximo — o release limpou o store antes da
+ * descompressão pendente anexar ~1.8GB, que ficou retido no store global.
+ * Sem quiescência, liberar cedo demais é inútil e a memória vaza chat a chat.
+ *
+ * Condição de saída: nenhum load em andamento E contagem de msgs estável
+ * por N polls consecutivos (o anexo tardio muda a contagem). Teto de prazo.
+ */
+async function waitForStoreQuiesce(chatId: string, deadlineMs = 20000): Promise<void> {
+  const startedAt = Date.now();
+  let stablePolls = 0;
+  let lastCount = -1;
+
+  while (Date.now() - startedAt < deadlineMs) {
+    const chat = resolveChatModel(chatId);
+    const state = chat?.msgs?.msgLoadState;
+    const count = chat ? countLoadedMsgs(chat) : 0;
+
+    if (!state?.isLoadingEarlierMsgs && !state?.isLoadingRecentMsgs && count === lastCount) {
+      stablePolls += 1;
+      if (stablePolls >= 5) return; // 5 × 300ms estável: quiesceu
+    } else {
+      stablePolls = 0;
+      lastCount = count;
+    }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  console.warn(`[WA-Bridge-Main] ${chatId}: store não quiesceu em ${deadlineMs}ms; seguindo mesmo assim.`);
 }
 
 /**
@@ -1062,6 +1101,12 @@ function boot(): void {
           throw new Error('chatId é obrigatório para liberar mensagens');
         }
 
+        // Espera cargas em background do próprio WhatsApp terminarem antes
+        // de limpar: loadEarlierMsgs anexa as msgs ao store ASYNC; limpar
+        // antes faz o anexo tardio (até ~1.8GB observado) ficar retido no
+        // MsgStore global até o fim da exportação (salto 387MB→2198MB no
+        // log entre release e o próximo chat).
+        await waitForStoreQuiesce(p.chatId);
         const result = releaseChatMsgs(p.chatId);
         if (!result.released) {
           console.info(`[WA-Bridge-Main] Liberação de ${p.chatId} ignorada: ${result.reason}`);
