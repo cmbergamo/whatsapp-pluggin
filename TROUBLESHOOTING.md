@@ -226,6 +226,22 @@ Este guia reúne o histórico completo de erros encontrados durante o desenvolvi
 
 ---
 
+### 15. Exportação OPFS: Nenhum Arquivo Salvo (Downloads Silenciosamente Descartados)
+
+- **Sintoma**: a exportação processa várias conversas ("já foram finalizados alguns chats"), o progresso avança, mas **nenhum arquivo aparece na pasta de Downloads** — sem erro no popup.
+- **Causa Raiz** (tentativa de migrar JSON para gravação incremental via OPFS):
+  1. **`chrome.offscreen.Reason.LOCAL_STORAGE`** foi adicionado junto com `BLOBS` no `createDocument`. A razão do documento offscreen define seu contexto de permissões; misturar motivos mudou o comportamento validado e nenhum erro foi propagado ao popup.
+  2. **`offscreen.ts` foi reescrito** com um protocolo novo (`OPFS_START` / `OPFS_WRITE_CHUNK` / `OPFS_FINISH_AND_DOWNLOAD`). O `offscreen.ts` reescrito respondia com mensagens que o handler `OFFSCREEN_DOWNLOAD` do background não reconhecia, e os erros iam para `console.warn` do offscreen (invisível ao usuário). Com `savedCount = 0`, o fluxo chamava `OPFS_ABORT` e descartava o arquivo temporário silenciosamente.
+  3. O fallback in-memory do OPFS (quando `createWritable` falha) acumula tudo em RAM no offscreen — contradiz a Regra 10 e reintroduziria o OOM que se queria resolver.
+- **Solução Aplicada**:
+  - **Reverter ao pipeline comprovado** (`git checkout <commit-bom> -- src/offscreen/offscreen.ts src/background/index.ts ...`): JSON e SQLite usam `downloadFile` → offscreen Blob URL + backpressure (Lição 2, item 4). Memória controlada: **uma conversa por vez** (Regra 10), não streaming dentro do arquivo.
+  - O streaming por lotes (`streamChatMessages`) continua disponível no `DatasetExporter` para uso futuro, mas **não** é o caminho de download default.
+- **Lição 4 (mudança de protocolo entre background ⇄ offscreen)**: o offscreen document é um componente crítico e silencioso — se o protocolo de mensagens mudar de um lado só, os downloads desaparecem **sem nenhum erro visível**. Antes de reescrever o `offscreen.ts`:
+  - Os `type`s de mensagem trocados entre background e offscreen formam um **contrato**; mudar de um lado exige mudar do outro no mesmo commit, com teste.
+  - Todo caminho de falha do offscreen deve propagar erro ao popup (a caixa de falhas), nunca só `console.warn`.
+  - Se um experimento (OPFS, File System Access, etc.) não funcionar em 1 ciclo de debug, **reverter** para o pipeline comprovado e documentar — não acumular tentativas sobre tentativas.
+- **Lição 5 (escolha da `reason` do offscreen)**: use apenas a razão estritamente necessária (`BLOBS` para Blob URLs). Adicionar razões "por precaução" altera o contexto do documento e invalida o comportamento previamente validado.
+
 ## 🩺 Checklist Rápido de Diagnóstico para o Desenvolvedor
 
 Se algo não estiver funcionando:
