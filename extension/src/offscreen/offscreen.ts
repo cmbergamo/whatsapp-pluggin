@@ -1,80 +1,76 @@
-// Offscreen document responsável pelos downloads da exportação.
+// Offscreen document: cria Blob URLs para os arquivos da exportação.
 //
 // Por que existe: o service worker do MV3 NÃO tem `URL.createObjectURL`, então
-// a alternativa seria `data:` URL em base64 — que multiplica o arquivo por
-// ~3x em strings gigantes no heap do SW e só é liberada quando o download
-// completa. Com downloads pendurados (ex.: permissão/limite do navegador),
-// as strings acumulavam e estouravam a memória (Out of Memory).
+// a alternativa seria `data:` URL em base64 — que multiplica o arquivo por ~3x
+// em strings gigantes no heap do SW. Este documento roda num contexto de página
+// com heap próprio: recebe os bytes via mensagem (structured clone), cria a
+// Blob URL (refcounted, o Chrome gerencia a memória) e devolve a URL ao
+// service worker.
 //
-// Este documento roda num contexto de página com heap próprio: recebe os
-// bytes via mensagem (structured clone), cria uma Blob URL (refcounted, o
-// Chrome gerencia a memória), baixa e revoga a URL ao final. O background
-// aguarda a confirmação de conclusão antes de processar o próximo chat
-// (backpressure), garantindo no máximo 1 arquivo em voo por vez.
+// IMPORTANTE: documents offscreen NÃO têm acesso à API `chrome.downloads`
+// (só DOM + messaging). O download em si é executado pelo SERVICE WORKER
+// (que tem a permissão), usando a Blob URL criada aqui. O SW também é quem
+// escuta `chrome.downloads.onChanged` para completion e avisa este documento
+// revogar a URL (revogar antes do fim interrompe o download).
 //
 // Referência: https://developer.chrome.com/docs/extensions/develop/concepts/offscreen-documents
 
-interface DownloadRequestPayload {
-  // Typed array recebido via structured clone do chrome.runtime: o buffer é
-  // ArrayBuffer puro (nunca SharedArrayBuffer), que é o que BlobPart exige.
-  bytes: Uint8Array<ArrayBuffer>;
+interface CreateUrlRequestPayload {
+  // IMPORTANTE: chrome.runtime.sendMessage (MV3) serializa com JSON, NÃO
+  // structured clone — um Uint8Array vira objeto {"0":123,...} ao atravessar
+  // a mensagem, e new Blob([objeto]) produz "[object Object]" no arquivo.
+  // Por isso os bytes viajam como base64 (JSON-safe) e são decodificados aqui.
+  bytesBase64: string;
   mime: string;
   filename: string;
   correlationId: string;
 }
 
-interface DownloadResponse {
+function base64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+interface OffscreenResponse {
   correlationId: string;
   success: boolean;
+  url?: string;
   error?: string;
 }
 
-function toMessage(payload: DownloadResponse): void {
+function toMessage(payload: OffscreenResponse): void {
   chrome.runtime.sendMessage({ source: 'WA_BRIDGE_OFFSCREEN', ...payload }).catch(() => {
     // Background pode ter sido suspenso; o timeout no chamador cobre o caso.
   });
 }
 
 chrome.runtime.onMessage.addListener((message: unknown) => {
-  const msg = message as { type?: string; payload?: DownloadRequestPayload } | undefined;
-  if (!msg || msg.type !== 'OFFSCREEN_DOWNLOAD' || !msg.payload) {
+  const msg = message as { type?: string; payload?: CreateUrlRequestPayload } | undefined;
+  if (!msg || msg.type !== 'OFFSCREEN_CREATE_URL' || !msg.payload) {
     return;
   }
 
-  const { bytes, mime, filename, correlationId } = msg.payload;
+  const { bytesBase64, mime, correlationId } = msg.payload;
 
   try {
+    const bytes = base64ToUint8Array(bytesBase64);
     const blob = new Blob([bytes], { type: mime });
     const url = URL.createObjectURL(blob);
-
-    chrome.downloads.download({ url, filename, saveAs: false, conflictAction: 'uniquify' }, (downloadId) => {
-      if (chrome.runtime.lastError || downloadId === undefined) {
-        URL.revokeObjectURL(url);
-        toMessage({ correlationId, success: false, error: chrome.runtime.lastError?.message || 'Falha ao iniciar download' });
-        return;
-      }
-
-      // Revoga a Blob URL apenas quando o download termina: revogar antes
-      // interrompe o download em andamento.
-      const listener = (delta: chrome.downloads.DownloadDelta): void => {
-        if (delta.id !== downloadId) return;
-        const state = delta.state?.current;
-        if (state === 'complete' || state === 'interrupted') {
-          chrome.downloads.onChanged.removeListener(listener);
-          URL.revokeObjectURL(url);
-          toMessage({
-            correlationId,
-            success: state === 'complete',
-            error: state === 'interrupted' ? 'Download interrompido pelo navegador' : undefined
-          });
-        }
-      };
-      chrome.downloads.onChanged.addListener(listener);
-    });
+    toMessage({ correlationId, success: true, url });
   } catch (err: unknown) {
     const msg2 = err instanceof Error ? err.message : String(err);
     toMessage({ correlationId, success: false, error: msg2 });
   }
 });
 
-console.log('[WA-Bridge-Offscreen] Documento offscreen pronto para downloads.');
+// O service worker manda revogar quando o download conclui (ou falha).
+chrome.runtime.onMessage.addListener((message: unknown) => {
+  const msg = message as { type?: string; url?: string } | undefined;
+  if (msg?.type === 'OFFSCREEN_REVOKE_URL' && typeof msg.url === 'string') {
+    URL.revokeObjectURL(msg.url);
+  }
+});
+
+console.log('[WA-Bridge-Offscreen] Documento offscreen pronto para Blob URLs.');

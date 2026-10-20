@@ -209,8 +209,10 @@ if (!alreadyLoaded) {
   // Comandos de Leitura (chats e mensagens para exportação)
   if (type.startsWith('WPP_')) {
     // Busca de mensagens pode hidratar histórico antigo (vários lotes do
-    // IndexedDB) antes de responder; o timeout padrão de 30s ficaria curto.
-    const timeoutMs = type === 'WPP_GET_MESSAGES' ? 120000 : 30000;
+    // IndexedDB) antes de responder; a varredura de stream (10M+ rows)
+    // pode levar muitos minutos.
+    const timeoutMs =
+      type === 'WPP_GET_MESSAGES' ? 120000 : type === 'WPP_EXPORT_STREAM' ? 3600000 : 30000;
     sendToMain(type, payload, timeoutMs)
       .then((data) => sendResponse({ success: true, data }))
       .catch((err: unknown) => {
