@@ -688,21 +688,82 @@ async function fetchPageFromIdb(
   // protobuf) e o mapeamento precisa ser ajustado com evidência.
   if (!idbShapeLogged) {
     idbShapeLogged = true;
+    // Preview recursivo (2 níveis) para revelar texto em subobjetos protobuf
+    // ex.: msg.textMessage.conversation = "olá".
+    const previewVal = (v: unknown, depth = 0): string => {
+      if (v === null || v === undefined) return String(v);
+      if (typeof v === 'object') {
+        if (depth >= 2) return '{…}';
+        const o = v as Record<string, unknown>;
+        const entries = Object.keys(o).slice(0, 12)
+          .map((k) => `${k}: ${previewVal(o[k], depth + 1)}`);
+        return `{${entries.join(', ')}}`;
+      }
+      const str = String(v);
+      return JSON.stringify(str.length > 80 ? `${str.slice(0, 80)}…` : str);
+    };
+    const dumpRow = (label: string, row: Record<string, unknown>): void => {
+      console.info(`[WA-Bridge-Main] IDB ${label}: keys=`, Object.keys(row).join(','));
+      for (const k of ['id', 'chatId', 'remote', 't', 'body', 'caption', 'type', 'subtype',
+        'fromMe', 'from', 'to', 'notifyName', 'msg', 'quotedMsgObj', 'isVcardOverMmsDocument']) {
+        if (k in row) console.info(`[WA-Bridge-Main]   row.${k} =`, previewVal(row[k]));
+      }
+      const msg = row.msg;
+      if (msg && typeof msg === 'object') {
+        const m = msg as Record<string, unknown>;
+        console.info(`[WA-Bridge-Main]   msg.keys=`, Object.keys(m).join(','));
+        for (const k of Object.keys(m).slice(0, 40)) {
+          console.info(`[WA-Bridge-Main]   msg.${k} =`, previewVal(m[k]));
+        }
+      } else {
+        console.info('[WA-Bridge-Main]   (row sem subobjeto msg)');
+      }
+    };
     try {
+      // 1) Primeira row do banco: dump completo (row nível + msg 1 nível).
       const probe = await getRows({ minRowId: 0, limit: 1 });
       const sample = Array.isArray(probe) ? probe[0] : undefined;
       if (sample && typeof sample === 'object') {
-        const keys = Object.keys(sample as Record<string, unknown>);
-        console.info('[WA-Bridge-Main] IDB row cru (amostra): keys=', keys.join(','));
-        const s = sample as Record<string, unknown>;
-        for (const k of ['id', 'chatId', 't', 'body', 'msg', 'type', 'fromMe', 'from', 'to']) {
-          const v = s[k];
-          const preview = typeof v === 'object' && v !== null
-            ? `{obj: ${Object.keys(v as Record<string, unknown>).slice(0, 10).join(',')}}`
-            : String(v ?? '').slice(0, 60);
-          console.info(`[WA-Bridge-Main]   ${k} = ${preview}`);
-        }
+        dumpRow('row cru (amostra #1)', sample as Record<string, unknown>);
       }
+
+      // 2) Contraprova + prova do override: varre até 200 rows procurando
+      //    (a) primeira row com row.body preenchido e
+      //    (b) primeira row com row.body vazio MAS msg.body preenchido —
+      //    se (b) existir, idbFlattenRow ({...msg, ...row}) está descartando
+      //    o texto, porque o row.body vazio sobrescreve o msg.body.
+      let foundFilled = false;
+      let foundOverride = false;
+      let minRowId = 0;
+      for (let scan = 0; scan < 4 && (!foundFilled || !foundOverride); scan++) {
+        const rows = await getRows({ minRowId, limit: 50 });
+        if (!Array.isArray(rows) || rows.length === 0) break;
+        for (const r0 of rows) {
+          const row = (r0 && typeof r0 === 'object' ? r0 : {}) as Record<string, unknown>;
+          const rowBody = typeof row.body === 'string' ? row.body : undefined;
+          const msgObj = row.msg && typeof row.msg === 'object'
+            ? (row.msg as Record<string, unknown>)
+            : undefined;
+          const msgBody = msgObj && typeof msgObj.body === 'string' ? msgObj.body : undefined;
+          if (!foundFilled && rowBody && rowBody.length > 0) {
+            dumpRow('row com body preenchido (contraprova)', row);
+            foundFilled = true;
+          }
+          if (!foundOverride && (!rowBody || rowBody === '') && msgBody && msgBody.length > 0) {
+            dumpRow('row.body vazio mas msg.body preenchido (PROVA do override no idbFlattenRow)', row);
+            foundOverride = true;
+          }
+          if (foundFilled && foundOverride) break;
+        }
+        const last = rows[rows.length - 1];
+        const lastRowId = idbExtractRowId(last);
+        if (typeof lastRowId !== 'number' || lastRowId <= minRowId) break;
+        minRowId = lastRowId;
+      }
+      console.info(
+        `[WA-Bridge-Main] Probe shape: row.body preenchido=${foundFilled}, ` +
+        `override msg.body→row.body vazio=${foundOverride}`
+      );
     } catch (err: unknown) {
       console.warn('[WA-Bridge-Main] Amostra do row IDB falhou:', err);
     }
@@ -1532,46 +1593,26 @@ function boot(): void {
           throw new Error('chatId é obrigatório para buscar mensagens');
         }
 
-        // CAMINHO PRIMÁRIO — leitura direta do IndexedDB (sem MsgModels):
-        // o caminho antigo (WPP.chat.getMessages → msgFindQuery) instancia
-        // MsgModels que o WhatsApp Web retém numa estrutura interna
-        // INACESSÍVEL (comprovado: store global estável ~750 com 108k
-        // modelos rastreados; purga remove 0–2; Δ +0.5MB/página). Ler os
-        // rows crus da store 'message' não instancia modelo nenhum — não
-        // há o que vazar.
-        if (typeof resolveWpp()?.indexdb?.getMessagesFromRowId === 'function') {
-          try {
-            const pageSize = 100;
-            const page = await traceAsync(
-              `idb.getMessagesFromRowId(limit=${pageSize})`,
-              p.chatId,
-              () => fetchPageFromIdb(p.chatId, pageSize)
-            );
-            logSample(`IDB: página (${page.messages.length} msgs, cursor=${idbChatCursor.get(p.chatId) ?? 0})`, p.chatId);
-            const messages = page.messages.map(sanitizeMessage);
-            logSample(`IDB: pós-sanitize (${messages.length} msgs)`, p.chatId);
-            postToIsolated(
-              'WPP_GET_MESSAGES_RESULT',
-              { chatId: p.chatId, messages, exhausted: page.exhausted },
-              correlationId
-            );
-            break;
-          } catch (err: unknown) {
-            // Fallback documentado: wa-js sem indexdb ou erro de IDB.
-            console.warn(
-              '[WA-Bridge-Main] Caminho IndexedDB falhou; usando getMessages (com vazamento conhecido):',
-              err instanceof Error ? err.message : err
-            );
-          }
-        }
+        // NOTA (2026-10): o caminho IDB (getMessagesFromRowId) foi REMOVIDO
+        // deste handler. Evidência: os rows crus não contêm o body em texto —
+        // o conteúdo vive em msgRowOpaqueData, blob CRIPTOGRAFADO
+        // ({_data, iv, _keyId, _scheme}) sem chave acessível ao injected.
+        // Ler por aqui devolvia mensagens com body: "". O caminho memória
+        // (WPP.chat.getMessages → MsgStore decifrado pela própria aba) é a
+        // única fonte de conteúdo e segue com as contramedidas de memória
+        // (pressão de heap, hidratação limitada, WPP_RELEASE_CHAT por chat).
 
-        // CAMINHO FALLBACK — WPP.chat.getMessages (retém memória; ver acima).
+        // CAMINHO ÚNICO — WPP.chat.getMessages (retém memória; ver acima).
         // Mantém o sinal de pressão para o background recarregar a aba.
         const memNow = performance.memory;
         const heapPct = memNow && memNow.jsHeapSizeLimit > 0
           ? memNow.usedJSHeapSize / memNow.jsHeapSizeLimit
           : 0;
-        if (heapPct > 0.25) {
+        // C: threshold 60% (era 25%). O release por chat devolve a memória
+        // no fim de cada conversa; com 25% cada hidratação média disparava
+        // reload (~40s+ de readiness cada) e a exportação ficava inviável.
+        // 60% mantém a proteção OOM sem reloads em rajada.
+        if (heapPct > 0.6) {
           console.warn(
             `[WA-Bridge-Main] Heap em ${(heapPct * 100).toFixed(0)}% do limite — ` +
               'sinalizando pressão de memória (vazamento interno do WhatsApp Web em getMessages).'
@@ -1583,7 +1624,9 @@ function boot(): void {
           );
           break;
         }
-        const pageSize = heapPct > 0.3 ? 10 : 25;
+        // A: pageSize 100 — alinhado ao pedido do exporter (era 25, forçando
+        // 4 round-trips IPC por página).
+        const pageSize = heapPct > 0.5 ? 50 : 100;
         const chat = getWppChat();
         const getMessagesFn = chat?.getMessages?.bind(chat);
         if (typeof getMessagesFn !== 'function') {
@@ -1603,22 +1646,27 @@ function boot(): void {
 
         const pageLen = (v: unknown): number => (Array.isArray(v) ? v.length : 0);
 
+        // B: HIDRATAÇÃO EM MASSA (uma vez por chat) — hydrateEarlierMsgs
+        // carrega o histórico disponível em lotes; rodá-lo a cada página
+        // tornava a exportação O(n²) (cada página re-invocava rounds de
+        // loadEarlierMsgs + esperas). Aqui: UM hidrate longo no 1º request
+        // do chat (sem âncora); páginas seguintes saem do store já em
+        // memória, sem hidratação por página (só quando esgotar o store).
+        if (!p.before) {
+          const hydrated = await hydrateEarlierMsgs(p.chatId, 30, 45_000);
+          logSampleForce(`hidratação em massa: ${hydrated} msgs`, p.chatId);
+        }
+
         let rawMsgs: unknown = await fetchPage();
         trackMsgModels(p.chatId, rawMsgs);
         logSample(`página: pós-fetch (${pageLen(rawMsgs)} msgs)`, p.chatId);
 
-        // A página veiu vazia/parcial porque o MsgStore não tem mensagens
-        // suficientes antes da âncora. Força o WhatsApp a carregar mais do
-        // IndexedDB (histórico antigo) e tenta de novo — mas com teto
-        // CURTO (3 rodadas, 12s): cada hydrateEarlierMsgs carrega rodadas
-        // inteiras de histórico no renderer. Esperar 60s por página esvazia
-        // a quota de memória da aba antes do releaseChatMsgs rodar (fim do
-        // chat) e derruba a aba com "Out of Memory" em histórico grande.
-        // O exporter repagina com a nova âncora, o que repete o processo
-        // com incrementalmente menos dados por round.
-        const hydrationDeadline = Date.now() + 12000;
+        // Store ainda insuficiente (hidratação em massa cortada por prazo ou
+        // conversa enorme): complementa com teto CURTO (2 rodadas, 8s) — o
+        // hydrate em massa já fez o trabalho pesado; aqui é só acabamento.
+        const hydrationDeadline = Date.now() + 8000;
         let rounds = 0;
-        while (pageLen(rawMsgs) < pageSize && rounds < 3 && Date.now() < hydrationDeadline) {
+        while (pageLen(rawMsgs) < pageSize && rounds < 2 && Date.now() < hydrationDeadline) {
           rounds += 1;
           const hydrated = await hydrateEarlierMsgs(p.chatId);
           if (hydrated <= 0) break; // sem histórico restante ou API indisponível

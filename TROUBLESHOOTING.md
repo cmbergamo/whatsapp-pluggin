@@ -261,6 +261,52 @@ Este guia reúne o histórico completo de erros encontrados durante o desenvolvi
 - **Lição 7 (medir antes de chutar causa)**: "sempre para no 524" parecia bug de conteúdo/mídia de um chat específico; a telemetria de heap mostrou acúmulo + chat gatilho. Uma função de 15 linhas com `performance.memory` nos marcos (início/fim de hidratação, release) separou as três hipóteses em uma execução. Instrumentar cedo, ajustar limiares com dados.
 - **Verificação**: `npx tsc --noEmit` ✓; `npm run build` ✓; `node --test extension/test/exporter.test.mjs` ✓. Teste de campo pendente: exportação completa dos 524+ chats com os arquivos válidos e logs `Hidratação de X sem progresso em 4 tentativas` nos chats gatilho.
 
+### 17. `body: ""` em Todas as Mensagens Exportadas — Conteúdo Não Vive Mais no Row do IndexedDB
+
+- **Sintoma**: arquivos JSON/SQLite gerados com todas as mensagens de `body: ""` (metadata correta: id, timestamp, fromMe, type). Acontecia tanto no fluxo stream (varredura IDB) quanto no handler `WPP_GET_MESSAGES` com caminho IDB primário.
+- **Diagnóstico com probe de shape** (log `IDB row achatado (amostra)` no console da aba):
+  ```
+  body = (vazio)   msg = (vazio)   chatId = (vazio)
+  msgRowOpaqueData = object keys=[_data, iv, _keyId, _scheme]
+    ._data = {obj:}   .iv = Uint8Array(16)   ._keyId = 1   ._scheme = 1
+  ```
+- **Causa Raiz**: o WhatsApp Web atual **não grava mais o `body` em texto claro no row do IndexedDB**. O conteúdo vive em `msgRowOpaqueData`, blob **criptografado** (`_data` + `iv` + `_keyId` + `_scheme`) — parte da criptografia at-rest do cliente. As chaves só existem no módulo interno; o injected não tem caminho suportado para decifrar. O suposto "row tem o mesmo shape dos attrs" (comentário antigo no código) deixou de valer.
+- **Implicações**:
+  - Varredura IDB (`getMessagesFromRowId`) serve apenas a **metadados** (id, t, fromMe, type, from/to) — nunca a conteúdo.
+  - Tipos `protocol`, `notification_template`, `call_log` são naturalmente sem corpo (receipts/notificações) — `body: ""` neles é correto, não bug.
+  - A **única fonte de `body`** é o MsgStore em memória da aba (mensagens decifradas pela própria aba): `WPP.chat.getMessages` + hidratação (`loadEarlierMsgs`), com todos os cuidados de memória do item 16.
+- **Solução Aplicada**:
+  1. `background/index.ts`: `POPUP_EXPORT_START` voltou a chamar `runPerChatExport` (fetch por conversa via MsgStore + `WPP_RELEASE_CHAT` por chat + arquivo por conversa). `runStreamExport` mantido como referência histórica — gera arquivos com body vazio.
+  2. `injected.ts`: caminho IDB removido do handler `WPP_GET_MESSAGES` (era primário e nunca teria body); caminho memória virou o único, com a evidência documentada em comentário.
+  3. Probe de shape permanente no 1º row da sessão (`IDB row achatado (amostra)`) — se o WhatsApp voltar a gravar texto claro, o log mostra na hora.
+- **Lição 8 (dado ausente ≠ mapeamento errado)**: antes de ajustar um mapeamento de campo, **provar onde o dado vive** com probe de shape (keys + preview recursivo). Assumir shape por documentação/expectativa custou um pipeline inteiro (stream IDB) construído sobre um campo que não existe mais. E: criptografia at-rest do host não é obstáculo contornável por engenharia — decifrar `msgRowOpaqueData` fora do módulo do WA é reversão frágil e zona cinzenta; a leitura correta é pela superfície que o host já decifra (MsgStore).
+
+### 18. Export Perde 475 de 527 Chats Após Reload por Pressão de Memória
+
+- **Sintoma**: exportação fluía (52 arquivos com body preenchido), disparava `Pressão de memória (25%)` → reload da aba → retomava → segundo reload → **todos os chats seguintes falhavam instantaneamente** (`runPerChatExport` registra falha por chat e segue): 52/527.
+- **Causa Raiz** (log da aba pós-2º reload): `Module MsgStore was not found`, `Module ChatStore was not found`, `s.isAuthenticated is not a function` em massa. O background esperava **8s fixos** após `chrome.tabs.reload`; o `sendToWhatsAppTab` reconectava o bridge (PING ok) mas o **wa-js ainda não terminava o boot do webpack** — finders de módulo injetados cedo demais falham e `WPP.chat.getMessages` fica indisponível para toda a exportação.
+- **Solução Aplicada** (`background/index.ts`, provider `getMessages`):
+  1. **Readiness real pós-reload**: polling `WPP_GET_STATUS` a cada 3s até `isReady === true` (deadline 60s) no lugar do `setTimeout(8000)`; margem de 4s após ready para o store popular os chats recentes.
+  2. **Guarda anti-loop**: 2+ reloads em 90s → pausa de 45s antes do próximo (reload em rajada indica heap não recuperado ou reinjeção falhando).
+  3. Se não ficar pronta em 60s: loga e segue (exporter re-tenta a página; dedupe por MsgKey cobre).
+- **Lição 9 (pronto ≠ conectado)**: content script respondendo PING significa que o **canal** existe, não que o **mundo** está pronto. `ensureScriptsInjected`/reconexão não substituem a espera do `WPP.webpack.onReady`. Toda retomada sobre reload precisa de polling de readiness do domínio (aqui: `WPP_GET_STATUS.isReady`), com deadline e degradação registrada.
+- **Lição 10 (falha silenciosa em massa é o pior modo de falha)**: o desenho "um chat que falha não aborta a exportação" correto para resiliência transformou o bug de reinjeção em perda silenciosa de 90% do resultado. Quando o mesmo erro pode se repetir para N itens consecutivos, **abortar ou pausar após K falhas idênticas em sequência** — continuar custa mais caro (horas de exportação inútil) do que parar.
+
+### 19. Exportação Extremamente Lenta (O(n²) de Hidratação + 4 Round-Trips por Página)
+
+- **Sintoma**: com o fluxo per-chat funcionando (item 17), a exportação de 527 chats ficou impraticável de lenta.
+- **Causas Raízes** (três multiplicadores combinados):
+  1. **Página desalinhada**: handler devolvia 25 msgs/request, exporter pedia 100 → 4 round-trips IPC por página.
+  2. **Hidratação por página**: página parcial re-invocava `hydrateEarlierMsgs` (até 3 rounds × 12 rodadas × esperas de 120ms) **a cada página** — o histórico cresce no store mas o custo por página não cai: **O(n²)** no total do chat.
+  3. **Threshold de pressão 25%**: com o release por chat devolvendo memória, cada hidratação média cruzava 25% e disparava reload (~40s+ de readiness cada — item 18).
+- **Solução Aplicada**:
+  1. **pageSize alinhado** (`injected.ts`): 25→100 msgs/request (50 sob heap >50%).
+  2. **Hidratação em massa por chat**: 1× `hydrateEarlierMsgs(30 rounds, 45s)` no 1º request do chat (sem âncora); páginas seguintes saem do store em memória, acabamento curto (2 rounds/8s) só se página parcial. O(n²) → **O(n)**.
+  3. **Threshold 60%**: alinhada ao guarda interno do hydrate (também 60%) — hidratação para exatamente onde a pressão sinalizaria; sem corrida, sem reloads em rajada.
+- **Lição 11 (alinhamento de granularidade)**: quando produtor e consumidor negociam tamanhos de lote independentes, desalinhamento multiplica round-trips. Alinhar constantes das duas pontas é otimização de 1 linha com ganho de 4×.
+- **Lição 12 (trabalho caro uma vez, não a cada iteração)**: operação de setup caro (hidratar histórico) dentro do loop de consumo vira quadrático quando o loop avança pelo próprio output do setup. Carregar o máximo possível uma vez (budget/limits definidos) e consumir do cache no loop é o padrão correto para leitura de store com paginação.
+- **Verificação**: `npm run build` ✓; `npx tsc --noEmit` ✓; `node --test extension/test/exporter.test.mjs` 8/8 ✓ (incl. retry de hidratação e dedupe de âncora).
+
 ## 🩺 Checklist Rápido de Diagnóstico para o Desenvolvedor
 
 Se algo não estiver funcionando:

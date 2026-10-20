@@ -372,6 +372,9 @@ const humanizer = new HumanizerEngine();
 humanizer.setSender(senderImpl);
 
 // Provedor de dados para o exportador
+// Timestamps dos últimos reloads da aba (guarda anti-loop de pressão/reload).
+let reloadTimestamps: number[] = [];
+
 const exporter = new DatasetExporter({
   getChats: async () => {
     const res = await sendToWhatsAppTab<{ chats: ChatSummary[] }>('WPP_GET_CHATS');
@@ -394,14 +397,48 @@ const exporter = new DatasetExporter({
         `[Background] Pressão de memória do renderer (${((res.heapPct ?? 0) * 100).toFixed(0)}%) — ` +
           'recarregando a aba do WhatsApp para liberar o heap (retomará a exportação).'
       );
+      // Guarda anti-loop: reloads em rajada indicam que o heap não é
+      // recuperado (ou a reinjeção falha e a pressão é lida errada).
+      // Após 2 reloads em 90s, pausa longa para o GC/aba estabilizarem
+      // antes do próximo — evita queimar os 475 chats restantes em falha.
+      const now = Date.now();
+      reloadTimestamps = reloadTimestamps.filter((t) => now - t < 90_000);
+      if (reloadTimestamps.length >= 2) {
+        console.warn('[Background] 2+ reloads em 90s — aguardando 45s antes do próximo (proteção anti-loop).');
+        await new Promise((r) => setTimeout(r, 45_000));
+      }
+      reloadTimestamps.push(now);
+
       const tab = await findWhatsAppTab();
       if (tab?.id !== undefined && tab.id !== null) {
         await chrome.tabs.reload(tab.id);
-        // Espera a aba voltar e o bridge reinjetar; PING no loop de sendToWhatsAppTab
-        // reconecta sozinho, mas damos um tempo mínimo para o load completar.
-        const { promise, resolve } = Promise.withResolvers<void>();
-        setTimeout(resolve, 8000);
-        await promise;
+        // Espera de readiness REAL (não tempo fixo): o wa-js precisa que o
+        // webpack do WhatsApp termine o boot. Reload anterior + 8s fixos
+        // deixavam o PING responder antes do WPP onReady e o getMessages
+        // seguinte falhava ("Module MsgStore was not found" em massa →
+        // todos os chats restantes perdidos).
+        const deadline = Date.now() + 60_000;
+        let ready = false;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 3000));
+          try {
+            const st = await sendToWhatsAppTab<{ isReady: boolean; isAuthenticated: boolean }>('WPP_GET_STATUS');
+            if (st.isReady) {
+              ready = true;
+              break;
+            }
+          } catch {
+            /* aba ainda carregando — tenta de novo até o deadline */
+          }
+        }
+        if (!ready) {
+          console.warn('[Background] Aba não ficou pronta em 60s após reload — seguindo mesmo assim (Página vazia + exhausted=false: exporter re-tenta).');
+        } else {
+          console.info('[Background] Aba pronta após reload (WPP onReady) — retomando exportação.');
+        }
+        // Margem para o WhatsApp terminar de popular o store com os chats
+        // recentes (o exporter re-tenta a página de qualquer forma).
+        await new Promise((r) => setTimeout(r, 4000));
       }
       // Página vazia + exhausted=false: o exporter entende "store incompleto"
       // e re-tenta a página — que agora roda numa aba recém-recarregada.
@@ -659,7 +696,14 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
           };
           sendResponse({ success: true, data: { totalChats: chats.length } });
 
-          void runStreamExport(chats, format, filter);
+    // Fluxo per-chat (memória decifrada): as rows do IDB não contêm mais o
+    // body em texto (comprovado em 2026-10: msgRowOpaqueData é blob cifrado
+    // [_data, iv, _keyId, _scheme] — sem chave acessível). O único caminho
+    // com conteúdo é o MsgStore em memória da aba (getMessages + hidratação),
+    // com release por chat e reload sob pressão de heap.
+    // runStreamExport (varredura IDB) fica como referência histórica — gera
+    // arquivos com body vazio.
+    void runPerChatExport(chats, format, filter);
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
           sendResponse({ success: false, error: msg });
