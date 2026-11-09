@@ -1,4 +1,3 @@
-console.log('[Copilot-Overlay] Módulo de Copilot RAG carregado (isolado em Shadow DOM, fora da árvore do React).');
 
 export interface CopilotConfig {
   enabled: boolean;

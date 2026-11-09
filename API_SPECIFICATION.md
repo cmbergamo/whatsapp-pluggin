@@ -26,6 +26,7 @@ export interface MessageProtocol<T = unknown> {
 | `WPP_OPEN_CHAT` | Isolated | Injected (MAIN) | Abre/cria a conversa na tela sem reload | `{"to": "5511999998888"}` |
 | `WPP_GET_MESSAGES` | Background | Injected (MAIN) | Página de mensagens (paginação da exportação); hidrata histórico antigo do IndexedDB antes de responder | Req: `{"chatId": "5511...@c.us", "count": 100, "before": "<id âncora>"}` · Res: `{"chatId", "messages": InboundMessageEvent[], "exhausted": boolean}` (`exhausted=true` = WhatsApp confirmou fim do histórico; `false` = ainda há, mas a hidratação falhou → o exporter tenta de novo). Timeout dedicado: 120s |
 | `WPP_SEND_TEXT` | Background | Isolated | Envia mensagem de texto | `{"to": "5511...", "content": "Olá", "simulateTyping": true}` |
+| `WPP_SEND_MEDIA` | Background | Isolated (→ MAIN) | Envia **anexo** (imagem/vídeo/áudio/documento/sticker) via `WPP.chat.sendFileMessage` | `{"to": "5511...", "content": "<data: URL \| URL http(s) \| base64 puro>", "mimetype": "application/pdf", "filename": "contrato.pdf", "caption": "Segue o contrato", "type": "document", "isPtt": false}` · Res: `{"success": true, "messageId", "target"}`. Timeout dedicado: 120s |
 | `WPP_NEW_MESSAGE` | Injected (MAIN) | Background | Notificação de nova mensagem recebida | `InboundMessageEvent` (ver abaixo) |
 | `POPUP_DIRECT_SEND` | Popup | Background | Disparo manual imediato | `{"to": "55...", "message": "Texto", "priority": "high"}` |
 | `POPUP_RETRY_QUEUE` | Popup | Background | Força reprocessamento da fila | `{}` |
@@ -99,11 +100,35 @@ O seu backend (Python Flask/FastAPI, n8n, Node.js) deve responder com HTTP 200 e
       "message": "Olá Carlos! Seu pedido #1042 já saiu para entrega.",
       "priority": "normal",
       "simulateTyping": true
+    },
+    {
+      "to": "5511999998888",
+      "attachment": {
+        "url": "https://meusite.com/nota-fiscal-1042.pdf",
+        "mimetype": "application/pdf",
+        "filename": "nota-fiscal-1042.pdf",
+        "caption": "Segue a nota fiscal do pedido #1042.",
+        "type": "document"
+      }
     }
   ]
 }
 ```
 *(Também é aceito responder diretamente com um array JSON: `[{"to": "...", "message": "..."}]`).*
+
+**Envio de anexos** — no lugar de (ou junto com) `message`, envie um objeto `attachment`:
+
+| Campo | Obrigatório | Descrição |
+|---|---|---|
+| `url` | um dos dois | URL http(s) que a aba do WhatsApp Web consiga baixar. |
+| `base64` | um dos dois | Conteúdo binário em base64 (com ou sem prefixo `data:`). Sem prefixo, `mimetype` monta o `data:` URL. |
+| `mimetype` | recomendado | MIME type (ex.: `application/pdf`, `image/png`). |
+| `filename` | opcional | Nome exibido no WhatsApp (ex.: `contrato.pdf`). |
+| `caption` | opcional | Legenda da mídia. |
+| `type` | opcional | `auto-detect` (padrão), `image`, `video`, `audio`, `document` ou `sticker`. |
+| `isPtt` | opcional | Somente áudio: envia como mensagem de voz. |
+
+O envio segue a mesma fila anti-ban e o mesmo fallback de 8/9 dígitos do texto.
 
 ---
 
@@ -167,7 +192,7 @@ Disponível quando o servidor opcional Node.js for executado (`npm run bridge:st
 | Método | Endpoint | Autenticação | Descrição |
 |---|---|---|---|
 | `GET` | `/health` | Pública | Retorna estado do bridge e da extensão |
-| `POST` | `/api/messages/send` | `X-API-Key` | Enfileira mensagem para envio |
+| `POST` | `/api/messages/send` | `X-API-Key` | Enfileira mensagem de **texto ou anexo** para envio (envie `message` e/ou `attachment` com `url`/`base64`) |
 | `GET` | `/api/chats` | `X-API-Key` | Retorna lista de conversas ativas |
 | `GET` | `/api/chats/:chatId/messages` | `X-API-Key` | Retorna mensagens do chat com paginação |
 | `GET` | `/api/queue/status` | `X-API-Key` | Métricas em tempo real da fila anti-ban |

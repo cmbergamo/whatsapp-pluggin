@@ -79,6 +79,7 @@ async function runTests() {
     // Teste 4: Conectar WebSocket simulador da extensão
     console.log('\n[Teste 4] Conectando Mock da Extensão via WebSocket...');
     const extWs = new WebSocket(`ws://127.0.0.1:${PORT}/ws/extension?token=${API_KEY}`);
+    let lastSendPayload = null;
     
     await new Promise((resolve, reject) => {
       extWs.on('open', resolve);
@@ -90,6 +91,7 @@ async function runTests() {
     extWs.on('message', (msg) => {
       const parsed = JSON.parse(msg.toString());
       if (parsed.action === 'SEND_MESSAGE') {
+        lastSendPayload = parsed.payload;
         extWs.send(JSON.stringify({
           id: parsed.id,
           action: parsed.action,
@@ -165,6 +167,75 @@ async function runTests() {
     assert.ok(receivedEvent !== null, 'Cliente de eventos deve ter recebido o evento');
     assert.strictEqual(receivedEvent.data.id, 'msg_recv_999');
     console.log('✓ Evento transmitido em tempo real para cliente externo com sucesso:', receivedEvent);
+
+    // Teste 9: Envio de ANEXO via API (apenas attachment, sem texto)
+    console.log('\n[Teste 9] Enviando ANEXO via POST /api/messages/send...');
+    lastSendPayload = null;
+    const sendMediaRes = await fetch(`${BASE_URL}/api/messages/send`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': API_KEY
+      },
+      body: JSON.stringify({
+        to: '5511988887777',
+        attachment: {
+          url: 'https://example.com/contrato.pdf',
+          mimetype: 'application/pdf',
+          filename: 'contrato.pdf',
+          caption: 'Segue o contrato'
+        },
+        priority: 'normal'
+      })
+    });
+    assert.strictEqual(sendMediaRes.status, 202, 'Anexo deve ser aceito com 202');
+    const sendMediaData = await sendMediaRes.json();
+    assert.strictEqual(sendMediaData.status, 'queued');
+    assert.ok(lastSendPayload && lastSendPayload.attachment, 'Bridge deve repassar o attachment à extensão');
+    assert.strictEqual(lastSendPayload.attachment.url, 'https://example.com/contrato.pdf');
+    assert.strictEqual(lastSendPayload.attachment.mimetype, 'application/pdf');
+    assert.strictEqual(lastSendPayload.message, undefined, 'Sem texto, "message" deve ser undefined');
+    console.log('✓ Anexo enfileirado e repassado:', lastSendPayload);
+
+    // Teste 10: base64 puro também é aceito
+    console.log('\n[Teste 10] Enviando anexo em base64 puro...');
+    const sendBase64Res = await fetch(`${BASE_URL}/api/messages/send`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': API_KEY
+      },
+      body: JSON.stringify({
+        to: '5511988887777',
+        attachment: { base64: 'aGVsbG8=', mimetype: 'image/png' }
+      })
+    });
+    assert.strictEqual(sendBase64Res.status, 202, 'base64 deve ser aceito com 202');
+    assert.strictEqual(lastSendPayload.attachment.base64, 'aGVsbG8=');
+    console.log('✓ Anexo base64 aceito');
+
+    // Teste 11: payloads inválidos devem retornar 400
+    console.log('\n[Teste 11] Validando rejeições (400)...');
+    const badAttachmentRes = await fetch(`${BASE_URL}/api/messages/send`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': API_KEY
+      },
+      body: JSON.stringify({ to: '5511988887777', attachment: { mimetype: 'image/png' } })
+    });
+    assert.strictEqual(badAttachmentRes.status, 400, 'Anexo sem url/base64 deve retornar 400');
+
+    const emptySendRes = await fetch(`${BASE_URL}/api/messages/send`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': API_KEY
+      },
+      body: JSON.stringify({ to: '5511988887777' })
+    });
+    assert.strictEqual(emptySendRes.status, 400, 'Sem "message" e sem "attachment" deve retornar 400');
+    console.log('✓ Rejeições de anexo OK');
 
     // Fecha conexões
     extWs.close();

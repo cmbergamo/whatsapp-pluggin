@@ -91,11 +91,9 @@ export class BridgeClient {
       : this.url;
 
     try {
-      console.log(`[BridgeClient] Conectando ao bridge local em ${this.url}...`);
       this.socket = new WebSocket(wsUrl);
 
       this.socket.onopen = () => {
-        console.log('[BridgeClient] Conexão WebSocket estabelecida com sucesso.');
         this.isConnecting = false;
         this.reconnectAttempt = 0;
         this.startHeartbeat();
@@ -136,8 +134,6 @@ export class BridgeClient {
 
     } catch (err: unknown) {
       this.isConnecting = false;
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn('[BridgeClient] Exceção ao abrir WebSocket:', msg);
       this.scheduleReconnect();
     }
   }
@@ -148,7 +144,6 @@ export class BridgeClient {
     const delays = [1000, 2000, 5000, 10000, 20000, 30000];
     const delay = delays[Math.min(this.reconnectAttempt - 1, delays.length - 1)];
 
-    console.log(`[BridgeClient] Tentativa de reconexão #${this.reconnectAttempt} em ${delay}ms...`);
     setTimeout(() => {
       this.connect();
     }, delay);
@@ -264,9 +259,7 @@ export class BridgeClient {
             payload: event
           })
         });
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.warn(`[BridgeClient] Falha ao despachar webhook para ${this.webhookUrl}:`, msg);
+      } catch {
       }
     }
   }

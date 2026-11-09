@@ -55,11 +55,15 @@ fastify.get('/health', async (_request, reply) => {
 fastify.post('/api/messages/send', async (request, reply) => {
   const body = (request.body && typeof request.body === 'object' ? request.body : {}) as SendMessagePayload;
 
-  if (!body.to || !body.message) {
+  const hasMessage = typeof body.message === 'string' && body.message.length > 0;
+  const attachment = body.attachment;
+  const hasAttachment = Boolean(attachment && (attachment.url || attachment.base64));
+
+  if (!body.to || (!hasMessage && !hasAttachment)) {
     return reply.status(400).send({
       statusCode: 400,
       error: 'Bad Request',
-      message: 'Campos "to" e "message" são obrigatórios'
+      message: 'Informe "to" e ("message" ou "attachment" com "url"/"base64")'
     });
   }
 
@@ -76,7 +80,8 @@ fastify.post('/api/messages/send', async (request, reply) => {
       'SEND_MESSAGE',
       {
         to: body.to,
-        message: body.message,
+        message: hasMessage ? body.message : undefined,
+        attachment: hasAttachment ? attachment : undefined,
         priority: body.priority || 'normal',
         simulateTyping: body.simulateTyping ?? true
       }
@@ -263,10 +268,6 @@ async function start() {
   });
 
   await fastify.listen({ port: config.port, host: config.host });
-  console.log(`[Bridge] Servidor iniciado em http://${config.host}:${config.port}`);
-  if (config.apiKey) {
-    console.log('[Bridge] Autenticação ativada via API Key');
-  }
 }
 
 start().catch((err: unknown) => {

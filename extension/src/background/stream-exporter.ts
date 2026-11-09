@@ -53,22 +53,11 @@ export class StreamExporter {
     }
     for (const m of messages) arr.push(m);
     this.appendCompleted += 1;
-    if (this.appendSeq <= 3 || this.appendSeq % 1000 === 0) {
-      const mem = Math.round(this.totalMessages * 0.2) / 10;
-      console.info(
-        `[StreamExporter] batch ${this.appendSeq}: chat=${chatId.slice(0, 20)}, ` +
-          `+${messages.length}, total=${this.totalMessages} msgs, ${this.chats.size} chats, ~${mem}KB`
-      );
-    }
     return Promise.resolve();
   }
 
   /** Aguarda todos os appends (no-op: síncrono, mas mantém a interface). */
   async drain(): Promise<void> {
-    console.info(
-      `[StreamExporter] drain: ${this.appendCompleted} batches, ` +
-        `${this.chats.size} chats, ${this.totalMessages} mensagens.`
-    );
   }
 
   /** Itera chats acumulados para conversão e download. */
@@ -76,15 +65,10 @@ export class StreamExporter {
     let idx = 0;
     for (const [chatId, arr] of this.chats) {
       idx += 1;
-      console.info(
-        `[StreamExporter] readBack ${idx}/${this.chats.size}: chat=${chatId.slice(0, 20)}, ` +
-          `msgs=${arr.length}`
-      );
       yield { chatId, messages: arr };
       // Libera a referência após entregar (o caller já baixou o arquivo).
       this.chats.delete(chatId);
     }
-    console.info(`[StreamExporter] readBack: ${idx} conversas lidas.`);
   }
 
   /** Limpa tudo (após downloads). */

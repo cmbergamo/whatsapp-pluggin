@@ -1,8 +1,35 @@
-import type { InboundMessageEvent, OutgoingMessageRequest, IntegrationConfig } from '../types';
+import type { InboundMessageEvent, OutgoingMessageRequest, OutgoingAttachment, IntegrationConfig } from '../types';
 
 export interface IntegrationEngineHandlers {
   onEnqueueMessage: (request: OutgoingMessageRequest) => Promise<unknown>;
   isWhatsAppReady: () => Promise<boolean>;
+}
+
+const ATTACHMENT_TYPES: readonly string[] = ['auto-detect', 'image', 'video', 'audio', 'document', 'sticker'];
+
+/**
+ * Normaliza um anexo vindo de fontes externas (polling/WS). Retorna `undefined`
+ * quando nenhuma origem de bytes/URL foi informada (`url` ou `base64`).
+ */
+function parseOutgoingAttachment(raw: unknown): OutgoingAttachment | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const rec = raw as Record<string, unknown>;
+
+  const url = typeof rec.url === 'string' && rec.url.trim() ? rec.url.trim() : undefined;
+  const base64 = typeof rec.base64 === 'string' && rec.base64.trim() ? rec.base64.trim() : undefined;
+  if (!url && !base64) return undefined;
+
+  const attachment: OutgoingAttachment = {};
+  if (url) attachment.url = url;
+  if (base64) attachment.base64 = base64;
+  if (typeof rec.mimetype === 'string') attachment.mimetype = rec.mimetype;
+  if (typeof rec.filename === 'string') attachment.filename = rec.filename;
+  if (typeof rec.caption === 'string') attachment.caption = rec.caption;
+  if (typeof rec.type === 'string' && ATTACHMENT_TYPES.includes(rec.type)) {
+    attachment.type = rec.type as OutgoingAttachment['type'];
+  }
+  if (typeof rec.isPtt === 'boolean') attachment.isPtt = rec.isPtt;
+  return attachment;
 }
 
 export class IntegrationEngine {
@@ -55,10 +82,8 @@ export class IntegrationEngine {
     await this.persistSettings();
 
     if (enabled) {
-      console.log('[IntegrationEngine] Integração Externa LIGADA.');
       this.startServices();
     } else {
-      console.log('[IntegrationEngine] Integração Externa DESLIGADA.');
       this.stopServices();
     }
 
@@ -86,9 +111,7 @@ export class IntegrationEngine {
   private async persistSettings(): Promise<void> {
     try {
       await chrome.storage.local.set({ integrationConfig: this.config });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn('[IntegrationEngine] Falha ao persistir configurações:', msg);
+    } catch {
     }
   }
 
@@ -145,9 +168,7 @@ export class IntegrationEngine {
           data: event
         })
       });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[IntegrationEngine] Erro ao enviar webhook para ${this.config.outgoingWebhookUrl}:`, msg);
+    } catch {
     }
   }
 
@@ -187,10 +208,12 @@ export class IntegrationEngine {
           for (const item of rawList) {
             if (item && typeof item === 'object') {
               const rec = item as Record<string, unknown>;
-              if (typeof rec.to === 'string' && typeof rec.message === 'string') {
+              const attachment = parseOutgoingAttachment(rec.attachment);
+              if (typeof rec.to === 'string' && (typeof rec.message === 'string' || attachment)) {
                 const req: OutgoingMessageRequest = {
                   to: rec.to,
-                  message: rec.message,
+                  message: typeof rec.message === 'string' ? rec.message : undefined,
+                  attachment,
                   priority: rec.priority === 'high' ? 'high' : 'normal',
                   simulateTyping: Boolean(rec.simulateTyping ?? true)
                 };
@@ -200,8 +223,6 @@ export class IntegrationEngine {
           }
         }
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.warn('[IntegrationEngine] Falha ao consultar polling externo:', msg);
       } finally {
         this.isPollingActive = false;
       }
@@ -235,18 +256,18 @@ export class IntegrationEngine {
           const parsed = JSON.parse(event.data) as Record<string, unknown>;
           if (parsed.action === 'SEND_MESSAGE' && parsed.payload && typeof parsed.payload === 'object') {
             const p = parsed.payload as Record<string, unknown>;
-            if (typeof p.to === 'string' && typeof p.message === 'string') {
+            const attachment = parseOutgoingAttachment(p.attachment);
+            if (typeof p.to === 'string' && (typeof p.message === 'string' || attachment)) {
               await this.handlers.onEnqueueMessage({
                 to: p.to,
-                message: p.message,
+                message: typeof p.message === 'string' ? p.message : undefined,
+                attachment,
                 priority: p.priority === 'high' ? 'high' : 'normal',
                 simulateTyping: Boolean(p.simulateTyping ?? true)
               });
             }
           }
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          console.warn('[IntegrationEngine] Erro ao ler mensagem do WebSocket externo:', msg);
+        } catch {
         }
       };
 
@@ -256,9 +277,7 @@ export class IntegrationEngine {
           setTimeout(() => this.connectExternalWebSocket(), 10000);
         }
       };
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn('[IntegrationEngine] Erro ao abrir WebSocket externo:', msg);
+    } catch {
     }
   }
 }

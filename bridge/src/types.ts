@@ -4,9 +4,22 @@ export interface BridgeConfig {
   apiKey: string;
 }
 
+export interface SendAttachmentPayload {
+  /** URL http(s) acessível pela aba do WhatsApp Web. */
+  url?: string;
+  /** Conteúdo binário em base64 (com ou sem prefixo `data:`). */
+  base64?: string;
+  mimetype?: string;
+  filename?: string;
+  caption?: string;
+  type?: 'auto-detect' | 'image' | 'video' | 'audio' | 'document' | 'sticker';
+  isPtt?: boolean;
+}
+
 export interface SendMessagePayload {
   to: string;
-  message: string;
+  message?: string;
+  attachment?: SendAttachmentPayload;
   priority?: 'normal' | 'high';
   simulateTyping?: boolean;
 }

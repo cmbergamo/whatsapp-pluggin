@@ -146,7 +146,6 @@ export class DatasetExporter {
     seenMessageKeys: Set<string> = new Set<string>(),
     onBatch?: (loadedCount: number) => void
   ): Promise<InboundMessageEvent[]> {
-    const chatName = chat.name || chat.id;
     const collectedMessages: InboundMessageEvent[] = [];
 
     const startTimestamp = options.startDate ? Math.floor(new Date(options.startDate).getTime() / 1000) : 0;
@@ -180,7 +179,6 @@ export class DatasetExporter {
         }
         pagesFetched += 1;
         if (pagesFetched > 100000) {
-          console.warn(`[Exporter] Guarda de segurança atingida em ${chatName} (${pagesFetched} páginas).`);
           break;
         }
 
@@ -188,10 +186,6 @@ export class DatasetExporter {
         // no renderer do WhatsApp a cada página; se a conversa crescer além
         // do teto, cortamos antes de estourar a memória da aba (OOM).
         if (collectedMessages.length >= DatasetExporter.MAX_MESSAGES_PER_CHAT) {
-          console.warn(
-            `[Exporter] Conversa ${chatName} excedeu o teto de segurança ` +
-              `(${DatasetExporter.MAX_MESSAGES_PER_CHAT} mensagens); exportando parcial para evitar OOM.`
-          );
           break;
         }
 
@@ -246,9 +240,7 @@ export class DatasetExporter {
         // esgotado. Cortar aqui perderia mensagens antigas em silêncio.
         // O fim real aparece como página vazia ou âncora estagnada acima.
       }
-    } catch (err: unknown) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
-      console.warn(`[DatasetExporter] Erro ao obter mensagens do chat ${chatName}:`, errorMsg);
+    } catch {
     }
 
     // Ordenação cronológica ascendente

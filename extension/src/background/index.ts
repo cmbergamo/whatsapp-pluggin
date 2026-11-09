@@ -6,13 +6,13 @@ import { StreamExporter } from './stream-exporter';
 import type {
   InboundMessageEvent,
   OutgoingMessageRequest,
+  OutgoingAttachment,
   ChatSummary,
   ExportFilterOptions,
   RateLimitConfig,
   IntegrationConfig
 } from '../types';
 
-console.log('[Background] Service Worker iniciando...');
 
 let activeWhatsAppTabId: number | null = null;
 let isWhatsAppAuthenticated = false;
@@ -36,9 +36,7 @@ async function findWhatsAppTab(): Promise<chrome.tabs.Tab | null> {
       activeWhatsAppTabId = waTab.id;
       return waTab;
     }
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn('[Background] Falha ao consultar abas:', msg);
+  } catch {
   }
 
   activeWhatsAppTabId = null;
@@ -50,7 +48,6 @@ async function ensureScriptsInjected(tabId: number): Promise<void> {
   try {
     await chrome.tabs.sendMessage(tabId, { type: 'PING' });
   } catch {
-    console.log(`[Background] Injetando content scripts na aba ${tabId}...`);
     try {
       await chrome.scripting.executeScript({
         target: { tabId },
@@ -62,9 +59,7 @@ async function ensureScriptsInjected(tabId: number): Promise<void> {
         world: 'MAIN',
         files: ['content/injected.js']
       });
-    } catch (injErr: unknown) {
-      const msg = injErr instanceof Error ? injErr.message : String(injErr);
-      console.warn('[Background] Falha na injeção de scripts:', msg);
+    } catch {
     }
   }
 }
@@ -123,7 +118,6 @@ async function ensureOffscreenDocument(): Promise<void> {
     const hasDoc = await chrome.offscreen.hasDocument();
     if (hasDoc) {
       await chrome.offscreen.closeDocument();
-      console.info('[Background] offscreen: documento antigo fechado.');
     }
   } catch {
     /* sem documento para fechar — ok */
@@ -134,7 +128,6 @@ async function ensureOffscreenDocument(): Promise<void> {
     reasons: [chrome.offscreen.Reason.BLOBS],
     justification: 'Criar Blob URLs para baixar os arquivos da exportação sem estourar a memória do service worker.'
   });
-  console.info('[Background] offscreen: documento criado (código atual).');
 }
 
 // Cacheia que o offscreen document está indisponível (permissão ausente ou
@@ -177,7 +170,6 @@ async function downloadViaDataUrl(bytes: Uint8Array, mime: string, filename: str
       chrome.downloads.onChanged.removeListener(listener);
       // Não falha o chat por timeout do completion: o download já foi
       // iniciado; só avisamos no log.
-      console.warn(`[Background] Timeout aguardando completion de ${filename}; seguindo.`);
       resolveDownload();
     }, 5 * 60 * 1000);
 
@@ -205,18 +197,14 @@ async function downloadViaDataUrl(bytes: Uint8Array, mime: string, filename: str
  * para `data:` URL com backpressure em vez de falhar todas as conversas.
  */
 async function downloadFile(bytes: Uint8Array, mime: string, filename: string): Promise<void> {
-  console.info(`[Background] downloadFile: ${filename}, ${bytes.length}B, offscreen=${!offscreenUnavailable}`);
   if (offscreenUnavailable) {
-    console.info(`[Background] downloadFile: usando data:URL (offscreen indisponível).`);
     return downloadViaDataUrl(bytes, mime, filename);
   }
   try {
     await downloadViaOffscreen(bytes, mime, filename);
-    console.info(`[Background] downloadFile: offscreen ok.`);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     if (/offscreen|createDocument|hasDocument|permissão|downloads?\s|reading 'download'/i.test(msg)) {
-      console.warn(`[Background] downloadFile: offscreen falhou (${msg}); fallback data:URL.`);
       offscreenUnavailable = true;
       return downloadViaDataUrl(bytes, mime, filename);
     }
@@ -233,9 +221,7 @@ async function downloadFile(bytes: Uint8Array, mime: string, filename: string): 
  * retornar; a Blob URL é revogada no offscreen ao final.
  */
 async function downloadViaOffscreen(bytes: Uint8Array, mime: string, filename: string): Promise<void> {
-  console.info(`[Background] offscreen: ensureDocument...`);
   await ensureOffscreenDocument();
-  console.info(`[Background] offscreen: document ok.`);
 
   const correlationId = `dl_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
   const { promise, resolve, reject } = Promise.withResolvers<OffscreenDownloadResult>();
@@ -253,7 +239,6 @@ async function downloadViaOffscreen(bytes: Uint8Array, mime: string, filename: s
     // chrome.runtime.sendMessage serializa com JSON (não structured clone),
     // e um Uint8Array viraria objeto — new Blob([objeto]) geraria arquivos
     // "[object Object]" (bug observado). Base64 é JSON-safe.
-    console.info(`[Background] offscreen: enviando OFFSCREEN_CREATE_URL (${bytes.length}B)...`);
     await chrome.runtime.sendMessage({
       type: 'OFFSCREEN_CREATE_URL',
       payload: { bytesBase64: uint8ToBase64(bytes), mime, filename, correlationId }
@@ -263,23 +248,19 @@ async function downloadViaOffscreen(bytes: Uint8Array, mime: string, filename: s
       throw new Error(created.error || `Falha ao criar Blob URL para ${filename}`);
     }
     blobUrl = created.url;
-    console.info(`[Background] offscreen: Blob URL criada: ${blobUrl.slice(0, 50)}...`);
 
     // 2) SW baixa.
-    console.info(`[Background] offscreen: chrome.downloads.download...`);
     const downloadId = await chrome.downloads.download({
       url: blobUrl,
       filename,
       saveAs: false,
       conflictAction: 'uniquify'
     });
-    console.info(`[Background] offscreen: download iniciado id=${downloadId}, aguardando completion...`);
 
     // 3) Espera a conclusão.
     await new Promise<void>((resolveDownload, rejectDownload) => {
       const dlTimeout = setTimeout(() => {
         chrome.downloads.onChanged.removeListener(listener);
-        console.warn(`[Background] offscreen: timeout completion de ${filename}; seguindo.`);
         resolveDownload();
       }, 5 * 60 * 1000);
 
@@ -298,7 +279,6 @@ async function downloadViaOffscreen(bytes: Uint8Array, mime: string, filename: s
       };
       chrome.downloads.onChanged.addListener(listener);
     });
-    console.info(`[Background] offscreen: download de ${filename} concluído.`);
   } finally {
     clearTimeout(timeout);
     pendingOffscreenDownloads.delete(correlationId);
@@ -357,6 +337,19 @@ const senderImpl: HumanizerSender = {
     });
     return result.messageId || 'ok';
   },
+  sendMedia: async (to: string, attachment: OutgoingAttachment) => {
+    const content = attachment.base64 ?? attachment.url ?? '';
+    const result = await sendToWhatsAppTab<{ messageId: string }>('WPP_SEND_MEDIA', {
+      to,
+      content,
+      mimetype: attachment.mimetype,
+      filename: attachment.filename,
+      caption: attachment.caption,
+      type: attachment.type,
+      isPtt: attachment.isPtt
+    });
+    return result.messageId || 'ok';
+  },
   isWhatsAppReady: async () => {
     try {
       const res = await sendToWhatsAppTab<{ isReady: boolean; isAuthenticated: boolean }>('WPP_GET_STATUS');
@@ -393,10 +386,6 @@ const exporter = new DatasetExporter({
     // única forma de devolver a memória — a exportação é retomável porque o
     // exporter dedupe por MsgKey e a paginação recomeça do chat atual.
     if (res.memoryPressure) {
-      console.warn(
-        `[Background] Pressão de memória do renderer (${((res.heapPct ?? 0) * 100).toFixed(0)}%) — ` +
-          'recarregando a aba do WhatsApp para liberar o heap (retomará a exportação).'
-      );
       // Guarda anti-loop: reloads em rajada indicam que o heap não é
       // recuperado (ou a reinjeção falha e a pressão é lida errada).
       // Após 2 reloads em 90s, pausa longa para o GC/aba estabilizarem
@@ -404,7 +393,6 @@ const exporter = new DatasetExporter({
       const now = Date.now();
       reloadTimestamps = reloadTimestamps.filter((t) => now - t < 90_000);
       if (reloadTimestamps.length >= 2) {
-        console.warn('[Background] 2+ reloads em 90s — aguardando 45s antes do próximo (proteção anti-loop).');
         await new Promise((r) => setTimeout(r, 45_000));
       }
       reloadTimestamps.push(now);
@@ -418,23 +406,16 @@ const exporter = new DatasetExporter({
         // seguinte falhava ("Module MsgStore was not found" em massa →
         // todos os chats restantes perdidos).
         const deadline = Date.now() + 60_000;
-        let ready = false;
         while (Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 3000));
           try {
             const st = await sendToWhatsAppTab<{ isReady: boolean; isAuthenticated: boolean }>('WPP_GET_STATUS');
             if (st.isReady) {
-              ready = true;
               break;
             }
           } catch {
             /* aba ainda carregando — tenta de novo até o deadline */
           }
-        }
-        if (!ready) {
-          console.warn('[Background] Aba não ficou pronta em 60s após reload — seguindo mesmo assim (Página vazia + exhausted=false: exporter re-tenta).');
-        } else {
-          console.info('[Background] Aba pronta após reload (WPP onReady) — retomando exportação.');
         }
         // Margem para o WhatsApp terminar de popular o store com os chats
         // recentes (o exporter re-tenta a página de qualquer forma).
@@ -538,18 +519,10 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
     case 'WPP_EXPORT_STREAM_BATCH': {
       const p = payload as { chatId?: string; messages?: unknown[] } | undefined;
       streamBatchCount += 1;
-      if (streamBatchCount <= 3 || streamBatchCount % 1000 === 0) {
-        console.info(
-          `[Background] batch ${streamBatchCount}: chat=${p?.chatId?.slice(0, 20)}, ` +
-            `msgs=${p?.messages?.length ?? 0}, streamRun=${!!streamRun}`
-        );
-      }
       if (!streamRun) {
-        console.warn(`[Background] batch ${streamBatchCount}: sem run ativa (ignorado).`);
         break;
       }
       if (!p?.chatId || !Array.isArray(p.messages)) {
-        console.warn(`[Background] batch ${streamBatchCount}: malformado (ignorado).`);
         break;
       }
       streamRun.appendBatch(p.chatId, p.messages).catch((err: unknown) => {
@@ -606,14 +579,12 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
 
     case 'POPUP_DIRECT_SEND': {
       const p = (payload && typeof payload === 'object' ? payload : {}) as OutgoingMessageRequest;
-      if (!p.to || !p.message) {
-        sendResponse({ success: false, error: 'Campos "to" e "message" são obrigatórios' });
+      if (!p.to || (!p.message && !p.attachment)) {
+        sendResponse({ success: false, error: 'Informe "to" e ("message" ou "attachment")' });
         return false;
       }
 
       humanizer.enqueue(p).catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.warn('[Background] Envio de mensagem na fila falhou:', msg);
       });
 
       sendResponse({
@@ -792,7 +763,6 @@ async function runStreamExport(
   filter: ExportFilterOptions
 ): Promise<void> {
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const totalChats = chats.length;
   // Mapa chatId → ChatSummary (nomes para os arquivos).
   const chatById = new Map<string, ChatSummary>(chats.map((c) => [c.id, c]));
 
@@ -818,7 +788,6 @@ async function runStreamExport(
   });
 
   try {
-    console.info('[Background] runStreamExport: iniciando. chats alvo:', totalChats);
     exportRunState.currentChatName = 'Varrendo histórico (uma passada)...';
     broadcastExportProgress();
 
@@ -826,28 +795,16 @@ async function runStreamExport(
     // (fire-and-forget do injected); aguardamos o DONE aqui por polling do estado.
     streamRun = stream;
     streamBatchCount = 0;
-    console.info('[Background] streamRun setado. Enviando WPP_EXPORT_STREAM à aba...');
     await sendToWhatsAppTab('WPP_EXPORT_STREAM', {});
-    console.info(
-      `[Background] DONE recebido da aba. batches SW: ${streamBatchCount}, ` +
-        `chatsSeen: ${stream.chatCount}, msgs: ${stream.totalMessages}. ` +
-        'Aguardando gravações OPFS pendentes (drain)...'
-    );
 
     // Aguarda todos os appends async completarem antes de ler.
     await stream.drain();
-    console.info(
-      `[Background] OPFS drenado: ${stream.chatCount} conversas, ` +
-        `${stream.totalMessages} mensagens gravadas.`
-    );
 
     // FASE 2 — conversão e downloads.
-    console.info('[Background] FASE 2: conversão e downloads.');
     exportRunState.currentChatName = 'Gerando arquivos...';
     broadcastExportProgress();
 
     let fileIndex = 0;
-    console.info(`[Background] readBack: iterando ${stream.chatCount} conversas...`);
     for await (const { chatId, messages: rawMessages } of stream.readBack()) {
       fileIndex += 1;
       const chat = chatById.get(chatId);
@@ -864,15 +821,9 @@ async function runStreamExport(
       const chatSummary: ChatSummary[] = chat ? [chat] : [{ id: chatId, name: chatId, isGroup: chatId.includes('@g.us'), unreadCount: 0, timestamp: 0, lastMessage: '' }];
 
       const fileBase = `whatsapp-${sanitizeExportFileName(chatLabel)}-${timestamp}`;
-      console.info(
-        `[Background] arquivo ${fileIndex}: chat=${chatId.slice(0, 20)}, ` +
-          `msgs=${messages.length}, formato=${format}`
-      );
       if (format === 'sqlite') {
         const binary = await exporter.generateSqliteDatabase(chatSummary, messages);
-        console.info(`[Background] arquivo ${fileIndex}: sqlite gerado (${binary.length}B), baixando...`);
         await downloadFile(binary, 'application/x-sqlite3', `${fileBase}.sqlite`);
-        console.info(`[Background] arquivo ${fileIndex}: download concluído.`);
       } else {
         const json = exporter.generateJsonDataset(chatSummary, messages, filter);
         const jsonText = JSON.stringify(json, null, 2);
@@ -881,13 +832,7 @@ async function runStreamExport(
         // "[object Object]", este log prova se o problema está na GERAÇÃO
         // (jsonText já contém o literal) ou no DOWNLOAD (jsonText ok mas
         // o arquivo vem diferente).
-        console.info(
-          `[Background] arquivo ${fileIndex}: json gerado (${bytes.length}B), ` +
-            `head=${JSON.stringify(jsonText.slice(0, 200))}, ` +
-            `msg0=${JSON.stringify(messages[0] ?? null)?.slice(0, 200)}`
-        );
         await downloadFile(bytes, 'application/json', `${fileBase}.json`);
-        console.info(`[Background] arquivo ${fileIndex}: download concluído.`);
       }
       exportRunState.exportedFiles += 1;
     }
@@ -960,9 +905,7 @@ async function runPerChatExport(
         // garantir que a memória é devolvida antes de continuar.
         try {
           await sendToWhatsAppTab('WPP_RELEASE_CHAT', { chatId: chat.id });
-        } catch (relErr: unknown) {
-          const relMsg = relErr instanceof Error ? relErr.message : String(relErr);
-          console.warn(`[Background] WPP_RELEASE_CHAT falhou para ${chatLabel}: ${relMsg}`);
+        } catch {
         }
 
         const fileBase = `whatsapp-${sanitizeExportFileName(chatLabel)}-${timestamp}`;
@@ -980,7 +923,6 @@ async function runPerChatExport(
       } catch (err: unknown) {
         // Uma conversa que falha não aborta a exportação: registra e segue.
         const msg = err instanceof Error ? err.message : String(err);
-        console.warn(`[Background] Exportação falhou para ${chatLabel}:`, msg);
         exportRunState.failures.push(`${chatLabel}: ${msg}`);
       }
     }

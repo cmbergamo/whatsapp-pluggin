@@ -2,7 +2,6 @@ import type { MessageProtocol } from '../types';
 import { CopilotOverlayManager } from './copilot-overlay';
 import { BrowserAutomator } from './browser-automator';
 
-console.log('[WA-Bridge-Isolated] Content script injetado no mundo ISOLATED.');
 
 type BrowserTimeoutHandle = number;
 
@@ -61,9 +60,7 @@ if (!alreadyLoaded) {
       }).catch(() => {
         // Ignora se worker estiver adormecido
       });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn('[WA-Bridge-Isolated] Falha ao enviar para background worker:', msg);
+    } catch {
     }
   });
 }
@@ -138,7 +135,6 @@ if (!alreadyLoaded) {
 
     (async () => {
       try {
-        console.log(`[WA-Bridge-Isolated] Despachando mensagem para ${to}...`);
 
         // 1. Tenta envio direto e abertura oficial da conversa
         let mainError = '';
@@ -151,7 +147,6 @@ if (!alreadyLoaded) {
           return;
         } catch (mainErr: unknown) {
           mainError = mainErr instanceof Error ? mainErr.message : String(mainErr);
-          console.warn(`[WA-Bridge-Isolated] Envio direto via WPP falhou (${mainError}), tentando via interface DOM:`, mainErr);
         }
 
         // 2. Fallback via interface visual DOM
@@ -173,16 +168,12 @@ if (!alreadyLoaded) {
               `Isso geralmente indica: conexão instável/desconectada do WhatsApp Web, versão desatualizada ou restrição da conta.`
             );
           }
-          if (verification?.status === 'pending') {
-            console.warn('[WA-Bridge-Isolated] Envio via DOM ainda pendente (relógio) — conexão instável com o WhatsApp Web.');
-          }
         } catch (verifyErr: unknown) {
           // Repassa apenas a recusa do WhatsApp; falha do verificador (ex.:
           // WPP indisponível) não invalida o envio feito via DOM.
           if (verifyErr instanceof Error && verifyErr.message.includes('RECUSOU')) {
             throw verifyErr;
           }
-          console.warn('[WA-Bridge-Isolated] Verificação de status indisponível:', verifyErr);
         }
 
         sendResponse({
@@ -212,7 +203,7 @@ if (!alreadyLoaded) {
     // IndexedDB) antes de responder; a varredura de stream (10M+ rows)
     // pode levar muitos minutos.
     const timeoutMs =
-      type === 'WPP_GET_MESSAGES' ? 120000 : type === 'WPP_EXPORT_STREAM' ? 3600000 : 30000;
+      type === 'WPP_GET_MESSAGES' ? 120000 : type === 'WPP_EXPORT_STREAM' ? 3600000 : type === 'WPP_SEND_MEDIA' ? 120000 : 30000;
     sendToMain(type, payload, timeoutMs)
       .then((data) => sendResponse({ success: true, data }))
       .catch((err: unknown) => {

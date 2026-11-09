@@ -73,4 +73,3 @@ chrome.runtime.onMessage.addListener((message: unknown) => {
   }
 });
 
-console.log('[WA-Bridge-Offscreen] Documento offscreen pronto para Blob URLs.');

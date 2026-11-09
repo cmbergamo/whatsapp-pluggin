@@ -8,6 +8,12 @@ fora do MsgStore), na migração para leitura direta do IndexedDB (sem MsgModels
 e na construção de um pipeline de exportação em stream com persistência OPFS
 (abortada por limitação de plataforma) → acumulação em memória no SW.
 
+> **Status (2026-11)**: a instrumentação temporária descrita neste documento
+> (`logSample`, `traceAsync`/`traceSync`, helper `__WA_MEM` e os logs
+> `[WA-Bridge-Mem]`) foi **removida do runtime** após a validação das correções.
+> Este documento permanece como registro histórico da investigação; reative a
+> instrumentação aqui descrita caso precise reinvestigar.
+
 ## Descobertas por camada
 
 ### 1. Vazamento de memória em `WPP.chat.getMessages` (wa-js 4.7.0)

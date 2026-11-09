@@ -13,7 +13,6 @@ function buildContentScriptsPlugin() {
       fs.mkdirSync(contentDist, { recursive: true });
 
       // 1. Compila injected.ts como IIFE auto-contido (sem imports externos)
-      console.log('[Vite-Plugin] Compilando content/injected.ts como IIFE...');
       await esbuildBuild({
         entryPoints: [resolve(__dirname, 'src/content/injected.ts')],
         outfile: resolve(contentDist, 'injected.js'),
@@ -24,7 +23,6 @@ function buildContentScriptsPlugin() {
       });
 
       // 2. Compila isolated.ts como IIFE auto-contido (sem imports externos)
-      console.log('[Vite-Plugin] Compilando content/isolated.ts como IIFE...');
       await esbuildBuild({
         entryPoints: [resolve(__dirname, 'src/content/isolated.ts')],
         outfile: resolve(contentDist, 'isolated.js'),
@@ -57,7 +55,6 @@ function buildContentScriptsPlugin() {
         }
       }
 
-      console.log('[Vite-Plugin] Build de content scripts IIFE e cópia de assets concluídos com sucesso!');
     }
   };
 }

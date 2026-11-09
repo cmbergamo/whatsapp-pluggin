@@ -21,6 +21,7 @@ Este repositório possui documentação arquitetural e técnica exaustiva para p
 
 Você **não precisa rodar servidores adicionais no terminal** para usar as funcionalidades:
 - **Disparo Humano Direto**: Envie mensagens com digitação simulada diretamente pelo popup da extensão.
+- **Envio de Anexos**: Imagens, vídeos, áudios, documentos e stickers (via `url` http(s) ou `base64`) pelas APIs de integração, com a mesma fila anti-ban.
 - **Exportação SQLite WASM em Memória**: Criação de banco de dados `.sqlite` e visualização de pares de FAQ (`v_faq_turnos`) rodando direto no browser via WebAssembly (`sql.js`).
 - **Anonimização LGPD/GDPR**: Sanitização instantânea de CPF, e-mail, telefone e cartão de crédito antes da exportação.
 - **Botão Master Liga / Desliga**: Controle total de quando a extensão aceita conexões externas.
@@ -87,11 +88,22 @@ A extensão fará `GET` periódico neste endpoint. Basta o seu programa responde
       "message": "Olá! Seu pedido já saiu para entrega.",
       "priority": "normal",
       "simulateTyping": true
+    },
+    {
+      "to": "5511999998888",
+      "attachment": {
+        "url": "https://meusite.com/nota-fiscal-1042.pdf",
+        "mimetype": "application/pdf",
+        "filename": "nota-fiscal-1042.pdf",
+        "caption": "Segue a nota fiscal do pedido #1042."
+      }
     }
   ]
 }
 ```
 A extensão recolhe as mensagens, abre a conversa sem recarregar o site, digita com comportamento humano e despacha com segurança anti-ban.
+
+> **📎 Anexos** — no lugar de (ou junto com) `message`, envie `attachment`. Use `url` (http/https) **ou** `base64` (com/sem prefixo `data:`), mais `mimetype`, `filename`, `caption` e `type` (`auto-detect` \| `image` \| `video` \| `audio` \| `document` \| `sticker`; `isPtt: true` para áudio de voz). O mesmo formato vale para o endpoint `POST /api/messages/send` do Bridge e para os comandos `SEND_MESSAGE` via WebSocket.
 
 ---
 

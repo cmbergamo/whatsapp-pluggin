@@ -422,9 +422,6 @@ async function handleExport(format: 'json' | 'sqlite'): Promise<void> {
           '"Carregar sem compactação" selecionando a pasta extension/dist (novas permissões exigem recarga completa — um reload NÃO basta).'
       );
     }
-    if (!active.has('offscreen') || typeof chrome.offscreen?.createDocument !== 'function') {
-      console.warn('[Popup] Permissão "offscreen" ausente; downloads usarão data: URL (mais lento, mais memória).');
-    }
 
     const res = await chrome.runtime.sendMessage({
       type: 'POPUP_EXPORT_START',

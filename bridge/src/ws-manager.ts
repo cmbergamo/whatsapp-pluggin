@@ -14,8 +14,6 @@ export class WebSocketManager {
   private isWhatsAppAuthenticated = false;
 
   public handleExtensionConnection(ws: WebSocket): void {
-    console.log('[WebSocketManager] Extensão WhatsApp conectada ao Bridge.');
-
     if (this.extensionSocket && this.extensionSocket !== ws) {
       try {
         this.extensionSocket.close();
@@ -69,7 +67,6 @@ export class WebSocketManager {
     });
 
     ws.on('close', () => {
-      console.log('[WebSocketManager] Extensão desconectada do Bridge.');
       if (this.extensionSocket === ws) {
         this.extensionSocket = null;
         this.isWhatsAppAuthenticated = false;
@@ -78,12 +75,11 @@ export class WebSocketManager {
     });
 
     ws.on('error', (err) => {
-      console.warn('[WebSocketManager] Erro no socket da extensão:', err.message);
+      console.error('[WebSocketManager] Erro no socket da extensão:', err.message);
     });
   }
 
   public handleEventClientConnection(ws: WebSocket): void {
-    console.log('[WebSocketManager] Novo cliente conectado a /ws/events.');
     this.eventClients.add(ws);
 
     // Envia status inicial de conexão

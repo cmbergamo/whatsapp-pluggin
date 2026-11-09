@@ -1,4 +1,3 @@
-console.log('[Browser-Automator] Motor visual DOM com proteção de chat carregado.');
 
 function sleep(ms: number): Promise<void> {
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -331,7 +330,6 @@ export class BrowserAutomator {
     for (const row of rows) {
       const text = (row.textContent || '').replace(/[^\d]/g, '');
       if (text.includes(lastDigits)) {
-        console.log(`[Browser-Automator] Contato encontrado na lista visível! Clicando...`);
         dispatchHumanClick(row);
         return true;
       }
@@ -344,7 +342,6 @@ export class BrowserAutomator {
   public async selectContactInSidebar(targetNumber: string): Promise<boolean> {
     const variants = generateNumberVariants(targetNumber);
     this.chatEvidence = null;
-    console.log(`[Browser-Automator] Procurando contato. Variantes geradas:`, variants);
 
     // 1. Tenta achar direto na lista lateral de conversas recentes
     for (const v of variants) {
@@ -373,7 +370,6 @@ export class BrowserAutomator {
 
     // 3. Testa as variantes no campo de busca
     for (const variant of variants) {
-      console.log(`[Browser-Automator] Pesquisando variante: "${variant}"...`);
       const headerBefore = this.getHeaderText();
       dispatchHumanClick(searchInput);
       await sleep(150);
@@ -398,14 +394,12 @@ export class BrowserAutomator {
       // Só confia nas linhas do painel se a busca realmente contém o número digitado
       const typed = (searchInput instanceof HTMLInputElement ? searchInput.value : searchInput.textContent) || '';
       if (typed.replace(/[^\d]/g, '') !== variant) {
-        console.warn(`[Browser-Automator] Campo de busca não refletiu a variante "${variant}" (valor: "${typed}"). Pulando.`);
         continue;
       }
 
       // Procura resultado na lista lateral (#pane-side)
       const rows = querySideRows();
       if (rows.length === 0) {
-        console.warn(`[Browser-Automator] Busca por "${variant}" não retornou linhas no painel.`);
         continue;
       }
 
@@ -419,19 +413,15 @@ export class BrowserAutomator {
       const targetRow = withDigits[0] ?? cells[0] ?? null;
 
       if (!targetRow) {
-        console.warn(`[Browser-Automator] ${rows.length} linhas sem célula de conversa identificável para "${variant}". Pulando.`);
         continue;
       }
 
-      console.log(`[Browser-Automator] Resultado encontrado para ${variant}! Clicando...`);
       dispatchHumanClick(targetRow);
       await sleep(800);
 
       if (this.confirmChatSelection(targetNumber, targetRow, headerBefore)) {
-        console.log(`[Browser-Automator] Chat confirmado: "${this.chatEvidence}"`);
         return true;
       }
-      console.warn(`[Browser-Automator] Resultado de "${variant}" não confirmado após o clique (header atual: "${this.getHeaderText()}").`);
     }
 
     // Fallback: pressiona Enter
@@ -530,7 +520,6 @@ export class BrowserAutomator {
 
   // Envio seguro com bloqueio estrito contra chat errado
   public async sendViaDom(to: string, message: string, simulateTyping = true): Promise<boolean> {
-    console.log(`[Browser-Automator] Iniciando envio seguro para ${to}...`);
 
     // 1. Se a conversa na tela não for a do contato, seleciona na barra lateral!
     if (!this.isChatOpen(to)) {
@@ -578,10 +567,8 @@ export class BrowserAutomator {
     // 4. Clica no botão de envio
     const sendButton = findSendButton();
     if (sendButton) {
-      console.log('[Browser-Automator] Clicando no botão Enviar...');
       dispatchHumanClick(sendButton);
     } else {
-      console.log('[Browser-Automator] Teclando Enter...');
       composer.dispatchEvent(new KeyboardEvent('keydown', {
         key: 'Enter',
         code: 'Enter',

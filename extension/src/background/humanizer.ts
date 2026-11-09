@@ -1,4 +1,4 @@
-import type { OutgoingMessageRequest, RateLimitConfig, RateMetrics } from '../types';
+import type { OutgoingAttachment, OutgoingMessageRequest, RateLimitConfig, RateMetrics } from '../types';
 export type { RateMetrics };
 
 export interface QueueItem {
@@ -29,6 +29,7 @@ export interface DeadLetterItem {
 export interface HumanizerSender {
   simulateTyping(to: string, durationMs: number): Promise<void>;
   sendText(to: string, text: string): Promise<string>;
+  sendMedia(to: string, attachment: OutgoingAttachment): Promise<string>;
   isWhatsAppReady(): Promise<boolean>;
 }
 
@@ -243,7 +244,6 @@ export class HumanizerEngine {
     }
 
     if (!this.sender) {
-      console.warn('[HumanizerEngine] Sender não configurado.');
       return;
     }
 
@@ -253,7 +253,6 @@ export class HumanizerEngine {
       const isReady = await this.sender.isWhatsAppReady();
       if (!isReady) {
         this.lastStatusMessage = 'Aguardando aba do WhatsApp Web...';
-        console.warn('[HumanizerEngine] WhatsApp não está pronto ou desconectado. Tentando novamente em 2s...');
         this.isProcessing = false;
 
         clearTimeout(this.retryTimer ?? undefined);
@@ -271,7 +270,6 @@ export class HumanizerEngine {
 
       if (metrics.isBlocked) {
         this.lastStatusMessage = 'Cota horária atingida. Aguardando liberação...';
-        console.warn('[HumanizerEngine] Teto horário atingido. Pausando fila por 60 segundos...');
         await this.sleep(60000);
         this.isProcessing = false;
         void this.processNext();
@@ -291,8 +289,14 @@ export class HumanizerEngine {
         }
       }
 
-      this.lastStatusMessage = `Enviando para ${target}...`;
-      const messageId = await this.sender.sendText(target, item.request.message);
+      let messageId: string;
+      if (item.request.attachment) {
+        this.lastStatusMessage = `Enviando anexo para ${target}...`;
+        messageId = await this.sender.sendMedia(target, item.request.attachment);
+      } else {
+        this.lastStatusMessage = `Enviando para ${target}...`;
+        messageId = await this.sender.sendText(target, item.request.message ?? '');
+      }
 
       // Sucesso
       this.queue.shift();
@@ -329,7 +333,6 @@ export class HumanizerEngine {
           });
           item.reject(new Error(`Falha definitiva após ${item.attempts} tentativas: ${errorMsg}`));
         } else {
-          console.warn(`[HumanizerEngine] Tentativa ${item.attempts} falhou para ${item.request.to}. Reprogramando...`);
           await this.sleep(2000 * item.attempts);
         }
       }

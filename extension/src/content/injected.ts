@@ -13,21 +13,42 @@ declare global {
   }
 }
 
-if (window.__WA_BRIDGE_MAIN_LOADED__) {
-  console.warn('[WA-Bridge-Main] Já inicializado; abortando re-injeção.');
-} else {
+// `performance.memory` é Chromium-only e não-standard (sem tipo no lib.dom):
+// declaramos aqui para poder ler o heap do renderer nas guardas de memória.
+interface PerfMemory {
+  usedJSHeapSize: number;
+  totalJSHeapSize: number;
+  jsHeapSizeLimit: number;
+}
+
+declare global {
+  interface Performance {
+    memory?: PerfMemory;
+  }
+}
+
+if (!window.__WA_BRIDGE_MAIN_LOADED__) {
   window.__WA_BRIDGE_MAIN_LOADED__ = true;
-  // Banner de versão na PRIMEIRA linha: garante que o build carregado na aba
-  // é o mais recente (vs. dist stale após reload parcial da extensão).
-  console.info('[WA-Bridge] v1.0.1 (build ' + new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC)');
   boot();
 }
 
-console.log('[WA-Bridge-Main] Content script injected in MAIN world.');
 
 interface SendTextPayload {
   to: string;
   content: string;
+  options?: Record<string, unknown>;
+}
+
+interface SendMediaPayload {
+  to: string;
+  /** `data:` URL, URL http(s) ou base64 puro do arquivo. */
+  content: string;
+  /** MIME type (obrigatório quando `content` é base64 puro sem prefixo `data:`). */
+  mimetype?: string;
+  filename?: string;
+  caption?: string;
+  type?: 'auto-detect' | 'image' | 'video' | 'audio' | 'document' | 'sticker';
+  isPtt?: boolean;
   options?: Record<string, unknown>;
 }
 
@@ -133,6 +154,7 @@ type WppCallable = (...args: unknown[]) => unknown;
 
 type WppChatModule = {
   sendTextMessage?: WppCallable;
+  sendFileMessage?: WppCallable;
   find?: WppCallable;
   openChatBottom?: WppCallable;
   getMessages?: (chatId: string, opts?: Record<string, unknown>) => Promise<unknown>;
@@ -244,241 +266,32 @@ async function waitForSendModule(timeoutMs = 6000): Promise<boolean> {
   }
 }
 
+// Mesma espera, porém para o envio de ARQUIVOS (`WPP.chat.sendFileMessage`),
+// que é um módulo distinto de `sendTextMessage` no wa-js.
+async function waitForFileModule(timeoutMs = 6000): Promise<boolean> {
+  const start = Date.now();
+  for (;;) {
+    const chat = getWppChat();
+    if (chat && typeof chat.sendFileMessage === 'function') return true;
+    if (Date.now() - start >= timeoutMs) return false;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, 500);
+    await promise;
+  }
+}
+
 function getWppDiagnostics(): string {
   const wpp = resolveWpp();
   if (!wpp) return 'window.WPP=undefined (wa-js não carregou)';
   const flags = getLoaderFlags(wpp);
   const chat = getWppChat();
   const chatState = chat === undefined ? 'undefined' : chat === null ? 'null' : typeof chat;
-  const fnState = chat ? typeof chat.sendTextMessage : 'n/a';
+  const sendTextState = chat ? typeof chat.sendTextMessage : 'n/a';
+  const sendFileState = chat ? typeof chat.sendFileMessage : 'n/a';
   const wp = `isInjected=${String(flags.isInjected)}, isReady=${String(flags.isReady)}, isFullReady=${String(flags.isFullReady)}`;
-  return `window.WPP=presente, WPP.chat=${chatState}, sendTextMessage=${fnState}, loader(${wp}), wa-js ${wpp.version ?? '?'} (suporta WhatsApp Web ${wpp.supportedWhatsappWeb ?? '?'})`;
+  return `window.WPP=presente, WPP.chat=${chatState}, sendTextMessage=${sendTextState}, sendFileMessage=${sendFileState}, loader(${wp}), wa-js ${wpp.version ?? '?'} (suporta WhatsApp Web ${wpp.supportedWhatsappWeb ?? '?'})`;
 }
 
-// ---------------------------------------------------------------------------
-// Telemetria de memória do renderer (diagnóstico de Out of Memory)
-// ---------------------------------------------------------------------------
-// `performance.memory` é Chromium-only e não-standard, mas é a única forma de
-// observar o heap JS da aba (COOP/COEP impede medir de fora).
-//
-// Estratégia em 3 camadas (em vez de snapshots soltos):
-//   1. `logSample`   — snapshot em um marco qualquer, com Δ vs. o marco
-//                      anterior. Revela ONDE a memória deu salto entre fases
-//                      (ex.: entre o release de um chat e o início do outro).
-//   2. `traceAsync`  — envolve um método inteiro: loga amostra na ENTRADA,
-//                      na SAÍDA e o Δ do escopo. Se o Δ é positivo acima do
-//                      limiar, agenda uma checagem 5s depois: se o heap não
-//                      caiu (GC já teve chance de rodar), os recursos
-//                      alocados pelo método ficaram RETIDOS — o método que
-//                      não encerrou o que alocou é exatamente o label logado.
-//   3. Round-by-round — dentro dos loops caros (hidratação), amostra por
-//                      iteração para isolar a chamada exata que inflou.
-//
-// Interpretação do log [WA-Bridge-Mem]:
-//   Δ positivo grande na saída + aviso de RETENÇÃO 5s depois → vazamento
-//   localizado no método do label. Δ positivo que volta ao normal nos 5s →
-//   apenas lixo pendente de GC (benigno). Δ entre marcos → salto entre fases.
-
-interface PerfMemory {
-  usedJSHeapSize: number;
-  totalJSHeapSize: number;
-  jsHeapSizeLimit: number;
-}
-
-// Chromium-only, não-standard (sem tipo no lib.dom): declaramos aqui.
-declare global {
-  interface Performance {
-    memory?: PerfMemory;
-  }
-}
-
-/** Salto entre marcos consecutivos que merece destaque no log (MB). */
-const HEAP_JUMP_WARN_MB = 15;
-/** Δ de saída de escopo acima do qual é tratado como suspeito (MB). */
-const HEAP_SCOPE_WARN_MB = 10;
-/** Espera pós-saída para confirmar retenção (dá tempo de um GC rodar). */
-const HEAP_RETENTION_CHECK_MS = 5000;
-
-interface HeapSample {
-  /** epoch ms da amostra */
-  t: number;
-  /** heap usado (MB) */
-  used: number;
-  /** heap alocado (MB) */
-  total: number;
-  /** limite do renderer (MB) */
-  limit: number;
-}
-
-let lastSample: HeapSample | undefined;
-
-function sampleHeap(): HeapSample | undefined {
-  const mem = performance.memory;
-  if (!mem) return undefined; // Firefox/Safari: sem telemetria
-  return {
-    t: Date.now(),
-    used: mem.usedJSHeapSize / 1048576,
-    total: mem.totalJSHeapSize / 1048576,
-    limit: mem.jsHeapSizeLimit / 1048576
-  };
-}
-
-function fmtSample(s: HeapSample): string {
-  const pct = s.limit > 0 ? Math.round((s.used / s.limit) * 100) : 0;
-  return `usado=${s.used.toFixed(1)}MB, alocado=${s.total.toFixed(1)}MB, limite=${s.limit.toFixed(1)}MB (${pct}%)`;
-}
-
-function fmtDelta(delta: number): string {
-  return `${delta >= 0 ? '+' : ''}${delta.toFixed(1)}MB`;
-}
-
-/**
- * Loga um snapshot de heap como marco, comparando com o marco anterior.
- * Um Δ positivo grande aqui = a fase entre os dois marcos alocou e manteve.
- *
- * Modo silencioso: marcos com Δ trivial (investigação anterior provou
- * hidratação/quiescência limpos) não geram linha — só amostras com Δ acima
- * de HEAP_QUIET_DELTA_MB ou o primeiro marco da sessão são impressas. Assim
- * o log da exportação fica restrito a onde há movimento de memória real.
- * Para forçar a impressão (marcos de fase importantes), use logSampleForce.
- */
-const HEAP_QUIET_DELTA_MB = 3;
-
-function logSample(label: string, chatId?: string, sample?: HeapSample): HeapSample | undefined {
-  return logSampleImpl(label, chatId, false, sample);
-}
-
-function logSampleForce(label: string, chatId?: string, sample?: HeapSample): HeapSample | undefined {
-  return logSampleImpl(label, chatId, true, sample);
-}
-
-function logSampleImpl(
-  label: string,
-  chatId: string | undefined,
-  force: boolean,
-  sample?: HeapSample
-): HeapSample | undefined {
-  const s = sample ?? sampleHeap();
-  if (!s) return undefined;
-
-  const scope = chatId ? ` [${chatId.slice(0, 20)}]` : '';
-  const prev = lastSample;
-  const delta = prev ? s.used - prev.used : Number.POSITIVE_INFINITY;
-  lastSample = s;
-
-  if (!force && prev && Math.abs(delta) <= HEAP_QUIET_DELTA_MB) {
-    return s; // Δ trivial: não polui o log (mantém lastSample atualizado)
-  }
-
-  if (prev) {
-    const gap = ((s.t - prev.t) / 1000).toFixed(1);
-    const flag = delta > HEAP_JUMP_WARN_MB ? '  ⚠ SALTO' : '';
-    console.info(
-      `[WA-Bridge-Mem] ${label}${scope}: ${fmtSample(s)} | Δ desde "${gap}s atrás"=${fmtDelta(delta)}${flag}`
-    );
-    if (delta > HEAP_JUMP_WARN_MB) {
-      console.warn(
-        `[WA-Bridge-Mem] ⚠ Salto de ${fmtDelta(delta)} entre "${label}" e o marco anterior — ` +
-          'a fase intermediária alocou e não devolveu.'
-      );
-    }
-  } else {
-    console.info(`[WA-Bridge-Mem] ${label}${scope}: ${fmtSample(s)}`);
-  }
-  return s;
-}
-
-/**
- * Envolve um método assíncrono com medição de memória na entrada e na saída.
- * Na saída, calcula o Δ do escopo; se ficou memória presa, agenda checagem
- * de retenção: passado o prazo (com chance de GC), se o heap segue acima da
- * ENTRADA, o método é denunciado como detentor dos recursos alocados.
- */
-async function traceAsync<T>(
-  label: string,
-  chatId: string | undefined,
-  fn: () => Promise<T>
-): Promise<T> {
-  const enter = sampleHeap();
-  const startedAt = Date.now();
-  try {
-    return await fn();
-  } finally {
-    const exit = sampleHeap();
-    if (enter && exit) {
-      const delta = exit.used - enter.used;
-      const ms = Date.now() - startedAt;
-      // Modo silencioso: investigação anterior mostrou que a esmagadora
-      // maioria das chamadas é Δ≈0; imprimir cada ENTRADA/SAÍDA gera dezenas
-      // de milhares de linhas sem sinal. Só imprimimos escopos com Δ
-      // suspeito (acima do limiar) ou que devolveram memória relevante.
-      if (Math.abs(delta) > HEAP_SCOPE_WARN_MB) {
-        const verdict = delta > HEAP_SCOPE_WARN_MB ? '⚠ memória PRESA no escopo' : '✓ liberou memória';
-        console.info(
-          `[WA-Bridge-Mem] ${label}${chatId ? ` [${chatId.slice(0, 20)}]` : ''}: ` +
-            `Δ escopo=${fmtDelta(delta)} em ${(ms / 1000).toFixed(1)}s → ${verdict}` +
-            ` (entrada=${fmtSample(enter)}; saída=${fmtSample(exit)})`
-        );
-        lastSample = exit;
-      }
-      if (delta > HEAP_SCOPE_WARN_MB) {
-        // Checagem diferida: usadoJSHeapSize inclui lixo ainda não coletado.
-        // Se após o prazo o heap segue acima da entrada, não é lixo — é
-        // referência viva: o método não encerrou o que alocou.
-        window.setTimeout(() => {
-          const later = sampleHeap();
-          if (!later) return;
-          const retained = later.used - enter.used;
-          if (retained > HEAP_SCOPE_WARN_MB) {
-            console.warn(
-              `[WA-Bridge-Mem] ⚠ RETENÇÃO confirmada em "${label}"` +
-                `${chatId ? ` [${chatId.slice(0, 20)}]` : ''}: ` +
-                `${fmtDelta(retained)} acima da entrada mesmo ${Math.round(HEAP_RETENTION_CHECK_MS / 1000)}s após o fim ` +
-                '(GC já teve chance de rodar). Método que não liberou os recursos alocados.'
-            );
-            logSample('checagem de retenção', chatId, later);
-          }
-        }, HEAP_RETENTION_CHECK_MS);
-      }
-    }
-  }
-}
-
-/** Variante síncrona de traceAsync (mesma política silenciosa). */
-function traceSync<T>(label: string, chatId: string | undefined, fn: () => T): T {
-  const enter = sampleHeap();
-  try {
-    return fn();
-  } finally {
-    const exit = sampleHeap();
-    if (enter && exit) {
-      const delta = exit.used - enter.used;
-      if (Math.abs(delta) > HEAP_SCOPE_WARN_MB) {
-        console.info(
-          `[WA-Bridge-Mem] ${label}${chatId ? ` [${chatId.slice(0, 20)}]` : ''}: ` +
-            `Δ escopo=${fmtDelta(delta)} (entrada=${fmtSample(enter)}; saída=${fmtSample(exit)})`
-        );
-        lastSample = exit;
-      }
-    }
-  }
-}
-
-// Console helper para medições manuais durante a investigação:
-// __WA_MEM.agora()  → snapshot imediato
-// __WA_MEM.marco("label") → loga marco com Δ vs. anterior
-declare global {
-  interface Window {
-    __WA_MEM?: {
-      agora: () => HeapSample | undefined;
-      marco: (label: string) => void;
-    };
-  }
-}
-window.__WA_MEM = {
-  agora: sampleHeap,
-  marco: (label: string) => void logSample(label)
-};
 
 // ---------------------------------------------------------------------------
 // Registro de MsgModels instanciados por getMessages (purga no release)
@@ -534,8 +347,6 @@ const idbChatCursor = new Map<string, number>();
 const IDB_SCAN_LIMIT = 500;
 /** Guarda: nº máximo de varreduras para achar rows de um chat numa página. */
 const IDB_MAX_SCANS_PER_PAGE = 40;
-/** Amostra do shape do row cru já logada nesta sessão. */
-let idbShapeLogged = false;
 
 function idbExtractChatId(row: unknown): string {
   if (!row || typeof row !== 'object') return '';
@@ -629,7 +440,6 @@ async function scanIdbWithSink(
   for (let scan = 0; scan < maxScans; scan++) {
     const rows = await getRows({ minRowId, limit: scanLimit });
     if (!Array.isArray(rows) || rows.length === 0) {
-      console.info(`[WA-Bridge-Stream] scan ${scan}: fim (0 rows em minRowId=${minRowId})`);
       break;
     }
 
@@ -645,15 +455,8 @@ async function scanIdbWithSink(
     const last = rows[rows.length - 1];
     const lastRowId = idbExtractRowId(last);
     scanned += rows.length;
-    if (scan < 5 || scan % 100 === 0) {
-      console.info(
-        `[WA-Bridge-Stream] scan ${scan}: ${rows.length} rows lidos, ${matched} com chatId, ` +
-          `minRowId=${minRowId}→${lastRowId}, total=${scanned}`
-      );
-    }
     options.onProgress?.(lastRowId, scanned);
     if (lastRowId <= minRowId) {
-      console.info(`[WA-Bridge-Stream] scan ${scan}: sem progresso (lastRowId=${lastRowId} ≤ minRowId=${minRowId}), encerrando`);
       break;
     }
     minRowId = lastRowId;
@@ -681,93 +484,6 @@ async function fetchPageFromIdb(
   let minRowId = chatCursor;
   let scans = 0;
   let reachedEnd = false;
-  // Diagnóstico de shape: o row cru do IDB deve ter os campos que
-  // sanitizeMessage lê (body, t, fromMe...). Na primeira row da sessão,
-  // logamos as keys e uma amostra dos valores — se `body` vier vazio nos
-  // arquivos exportados, o dado real vive em outro campo (ex.: row.msg
-  // protobuf) e o mapeamento precisa ser ajustado com evidência.
-  if (!idbShapeLogged) {
-    idbShapeLogged = true;
-    // Preview recursivo (2 níveis) para revelar texto em subobjetos protobuf
-    // ex.: msg.textMessage.conversation = "olá".
-    const previewVal = (v: unknown, depth = 0): string => {
-      if (v === null || v === undefined) return String(v);
-      if (typeof v === 'object') {
-        if (depth >= 2) return '{…}';
-        const o = v as Record<string, unknown>;
-        const entries = Object.keys(o).slice(0, 12)
-          .map((k) => `${k}: ${previewVal(o[k], depth + 1)}`);
-        return `{${entries.join(', ')}}`;
-      }
-      const str = String(v);
-      return JSON.stringify(str.length > 80 ? `${str.slice(0, 80)}…` : str);
-    };
-    const dumpRow = (label: string, row: Record<string, unknown>): void => {
-      console.info(`[WA-Bridge-Main] IDB ${label}: keys=`, Object.keys(row).join(','));
-      for (const k of ['id', 'chatId', 'remote', 't', 'body', 'caption', 'type', 'subtype',
-        'fromMe', 'from', 'to', 'notifyName', 'msg', 'quotedMsgObj', 'isVcardOverMmsDocument']) {
-        if (k in row) console.info(`[WA-Bridge-Main]   row.${k} =`, previewVal(row[k]));
-      }
-      const msg = row.msg;
-      if (msg && typeof msg === 'object') {
-        const m = msg as Record<string, unknown>;
-        console.info(`[WA-Bridge-Main]   msg.keys=`, Object.keys(m).join(','));
-        for (const k of Object.keys(m).slice(0, 40)) {
-          console.info(`[WA-Bridge-Main]   msg.${k} =`, previewVal(m[k]));
-        }
-      } else {
-        console.info('[WA-Bridge-Main]   (row sem subobjeto msg)');
-      }
-    };
-    try {
-      // 1) Primeira row do banco: dump completo (row nível + msg 1 nível).
-      const probe = await getRows({ minRowId: 0, limit: 1 });
-      const sample = Array.isArray(probe) ? probe[0] : undefined;
-      if (sample && typeof sample === 'object') {
-        dumpRow('row cru (amostra #1)', sample as Record<string, unknown>);
-      }
-
-      // 2) Contraprova + prova do override: varre até 200 rows procurando
-      //    (a) primeira row com row.body preenchido e
-      //    (b) primeira row com row.body vazio MAS msg.body preenchido —
-      //    se (b) existir, idbFlattenRow ({...msg, ...row}) está descartando
-      //    o texto, porque o row.body vazio sobrescreve o msg.body.
-      let foundFilled = false;
-      let foundOverride = false;
-      let minRowId = 0;
-      for (let scan = 0; scan < 4 && (!foundFilled || !foundOverride); scan++) {
-        const rows = await getRows({ minRowId, limit: 50 });
-        if (!Array.isArray(rows) || rows.length === 0) break;
-        for (const r0 of rows) {
-          const row = (r0 && typeof r0 === 'object' ? r0 : {}) as Record<string, unknown>;
-          const rowBody = typeof row.body === 'string' ? row.body : undefined;
-          const msgObj = row.msg && typeof row.msg === 'object'
-            ? (row.msg as Record<string, unknown>)
-            : undefined;
-          const msgBody = msgObj && typeof msgObj.body === 'string' ? msgObj.body : undefined;
-          if (!foundFilled && rowBody && rowBody.length > 0) {
-            dumpRow('row com body preenchido (contraprova)', row);
-            foundFilled = true;
-          }
-          if (!foundOverride && (!rowBody || rowBody === '') && msgBody && msgBody.length > 0) {
-            dumpRow('row.body vazio mas msg.body preenchido (PROVA do override no idbFlattenRow)', row);
-            foundOverride = true;
-          }
-          if (foundFilled && foundOverride) break;
-        }
-        const last = rows[rows.length - 1];
-        const lastRowId = idbExtractRowId(last);
-        if (typeof lastRowId !== 'number' || lastRowId <= minRowId) break;
-        minRowId = lastRowId;
-      }
-      console.info(
-        `[WA-Bridge-Main] Probe shape: row.body preenchido=${foundFilled}, ` +
-        `override msg.body→row.body vazio=${foundOverride}`
-      );
-    } catch (err: unknown) {
-      console.warn('[WA-Bridge-Main] Amostra do row IDB falhou:', err);
-    }
-  }
 
   while (collected.length < limit && scans < IDB_MAX_SCANS_PER_PAGE) {
     scans += 1;
@@ -842,22 +558,6 @@ function countLoadedMsgs(chat: ChatModelLike): number {
 }
 
 /**
- * Tamanho do MsgStore GLOBAL (todos os chats). Diagnóstico de retenção:
- * se cresce página a página, os MsgModels criados por getMessages estão
- * sendo registrados no store global (mesmo sem anexar ao chat) e a purga
- * por identidade deveria derrubar no release. Se NÃO cresce, a retenção
- * está em outra estrutura (cache do msgFindQuery, fila de inicialização).
- */
-function countGlobalMsgs(): number {
-  try {
-    const models = resolveWpp()?.whatsapp?.MsgStore?.getModelsArray?.();
-    return Array.isArray(models) ? models.length : -1;
-  } catch {
-    return -1;
-  }
-}
-
-/**
  * Carrega lotes do IndexedDB do WhatsApp para o MsgStore do chat.
  * Retorna o total de mensagens novas carregadas nesta chamada.
  * Não lança: falhas de API/rede encerram a rodada sem derrubar a exportação.
@@ -889,29 +589,20 @@ async function hydrateEarlierMsgs(
   // nova de hidratação. O GC já não recupera e o próximo load derruba a aba.
   const mem = performance.memory;
   if (mem && mem.usedJSHeapSize > mem.jsHeapSizeLimit * 0.6) {
-    console.warn(
-      `[WA-Bridge-Main] Heap em ${Math.round((mem.usedJSHeapSize / mem.jsHeapSizeLimit) * 100)}% do limite; ` +
-        `hidratação suspensa para ${chatId}.`
-    );
     if (chat.msgs?.msgLoadState) chat.msgs.msgLoadState.noEarlierMsgs = true;
     return 0;
   }
 
-  logSampleForce('hidratação: início', chatId);
   const startedAt = Date.now();
   let totalLoaded = 0;
   let waitingForLoad = 0;
 
   for (let round = 0; round < maxRounds; round++) {
     if (Date.now() - startedAt > deadlineMs) {
-      console.info(
-        `[WA-Bridge-Main] Hidratação de ${chatId} encerrada por prazo após ${totalLoaded} mensagens.`
-      );
       break;
     }
     // Amostra por round: isola qual iteração do loop inflou o heap (o salto
     // entre round N e N+1 aponta a chamada de load responsável).
-    if (round > 0) logSample(`hidratação: round ${round}`, chatId);
     const state = chat.msgs?.msgLoadState;
     if (state?.noEarlierMsgs) break; // não há mais histórico disponível
     if (state?.isLoadingEarlierMsgs) {
@@ -921,7 +612,6 @@ async function hydrateEarlierMsgs(
         // Desiste — o WhatsApp pode estar descomprimindo lote no background
         // e cada nova chamada só empilha memória (crash observado: +0 msgs
         // por round com heap crescendo até 4GB).
-        console.warn(`[WA-Bridge-Main] ${chatId}: load em andamento não conclui; hidratação abortada.`);
         break;
       }
       await new Promise((r) => setTimeout(r, 120));
@@ -936,7 +626,6 @@ async function hydrateEarlierMsgs(
       try {
         await chat.loadRecentMsgs();
       } catch (err) {
-        console.warn('[WA-Bridge-Main] loadRecentMsgs falhou:', err);
       }
       const nowRecent = countLoadedMsgs(chat);
       if (nowRecent > 0) {
@@ -953,7 +642,6 @@ async function hydrateEarlierMsgs(
       if (chat.msgs?.msgLoadState) {
         chat.msgs.msgLoadState.noEarlierMsgs = true;
       }
-      console.warn('[WA-Bridge-Main] ChatModel.loadEarlierMsgs indisponível; export segue com o store local');
       break;
     }
 
@@ -961,7 +649,6 @@ async function hydrateEarlierMsgs(
       await chat.loadEarlierMsgs();
     } catch (err) {
       // WA atualizou a API interna (ex.: waitForChatLoading em undefined)
-      console.warn('[WA-Bridge-Main] loadEarlierMsgs falhou:', err);
       break;
     }
 
@@ -970,7 +657,6 @@ async function hydrateEarlierMsgs(
     totalLoaded += after - before;
   }
 
-  logSampleForce(`hidratação: fim (+${totalLoaded} msgs)`, chatId);
 
   if (totalLoaded > 0) {
     hydrationZeroGain.delete(chatId);
@@ -985,10 +671,6 @@ async function hydrateEarlierMsgs(
       // 4 chamadas sem ganho nenhum: desiste do histórico deste chat.
       if (chat.msgs?.msgLoadState) chat.msgs.msgLoadState.noEarlierMsgs = true;
       hydrationZeroGain.delete(chatId);
-      console.warn(
-        `[WA-Bridge-Main] Hidratação de ${chatId} sem progresso em 4 tentativas; ` +
-          'histórico marcado como inacessível para esta sessão.'
-      );
     }
   }
 
@@ -1048,7 +730,6 @@ function releaseChatMsgs(chatId: string): { released: boolean; reason?: string; 
         for (const m of chatModels) tracked.add(m);
 
         const models = globalStore.getModelsArray();
-        const globalBefore = Array.isArray(models) ? models.length : -1;
         if (Array.isArray(models)) {
           for (const m of models) {
             // Identidade (rastreados + collection) ou predicate por id
@@ -1059,15 +740,9 @@ function releaseChatMsgs(chatId: string): { released: boolean; reason?: string; 
             }
           }
         }
-        const globalAfter = countGlobalMsgs();
-        console.info(
-          `[WA-Bridge-Mem] purga detalhe [${chatId.slice(0, 20)}]: rastreados=${tracked.size}, ` +
-            `store global ${globalBefore}→${globalAfter} (removidos=${purgedFromGlobal})`
-        );
       } catch (err: unknown) {
         // Best-effort: se o store global não expõe a API esperada, seguimos
         // com o reset da collection do chat (efeito parcial, mas sem quebrar).
-        console.warn('[WA-Bridge-Main] Falha ao limpar MsgStore global:', err);
       }
     }
 
@@ -1080,7 +755,6 @@ function releaseChatMsgs(chatId: string): { released: boolean; reason?: string; 
     // áudio/vídeo) das mensagens hidratadas em cache próprio, separado do
     // MsgStore. Sem esta purga, exportar centenas de chats acumula blobs
     // até estourar o heap (crash determinístico sempre no mesmo chat N).
-    let mediaPurged = false;
     const mediaCacheCandidate = resolveWpp()?.whatsapp?.MediaBlobCache;
     // Cast nomeado: MediaBlobCache é estrutura interna do WA sem tipos
     // públicos; só duas assinaturas de método nos interessam (clear/remove).
@@ -1090,16 +764,9 @@ function releaseChatMsgs(chatId: string): { released: boolean; reason?: string; 
     if (mediaCache && typeof mediaCache.clear === 'function') {
       try {
         mediaCache.clear();
-        mediaPurged = true;
-      } catch (err: unknown) {
-        console.warn('[WA-Bridge-Main] Falha ao limpar MediaBlobCache:', err);
-      }
+      } catch { /* best-effort */ }
     }
 
-    logSampleForce(
-      `releaseChatMsgs: purga feita (global=${purgedFromGlobal}, mídia=${mediaPurged ? 'ok' : 'n/d'})`,
-      chatId
-    );
     return { released: true, purgedFromGlobal };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1139,7 +806,6 @@ async function waitForStoreQuiesce(chatId: string, deadlineMs = 20000): Promise<
     }
     await new Promise((r) => setTimeout(r, 300));
   }
-  console.warn(`[WA-Bridge-Main] ${chatId}: store não quiesceu em ${deadlineMs}ms; seguindo mesmo assim.`);
 }
 
 /**
@@ -1217,13 +883,11 @@ async function verifyLastSentStatus(
 // Envio resiliente que testa automaticamente as variações de 8 e 9 dígitos da Meta
 async function dispatchWithFallback(to: string, content: string, options?: Record<string, unknown>): Promise<string> {
   const targets = getDestinationVariants(to);
-  console.log(`[WA-Bridge-Main] Despachando com busca inteligente nas variantes:`, targets);
 
   let lastError: Error | null = null;
 
   for (const target of targets) {
     try {
-      console.log(`[WA-Bridge-Main] Tentando enviar para: ${target}...`);
 
       // 1. Cria a conversa e abre na tela
       const chat = getWppChat();
@@ -1235,7 +899,6 @@ async function dispatchWithFallback(to: string, content: string, options?: Recor
           await chat.openChatBottom(target);
         }
       } catch (findErr) {
-        console.warn(`[WA-Bridge-Main] Aviso em find para ${target}:`, findErr);
       }
 
       // 2. Envia a mensagem com criação garantida de chat
@@ -1250,31 +913,92 @@ async function dispatchWithFallback(to: string, content: string, options?: Recor
         throw new Error(`WPP.chat.sendTextMessage indisponível (${getWppDiagnostics()})`);
       }
 
-      let messageId = 'ok';
-      if (result && typeof result === 'object') {
-        const idValue: unknown = Object.entries(result).find(([key]) => key === 'id')?.[1];
-        if (idValue && typeof idValue === 'object') {
-          const serialized: unknown = Object.entries(idValue).find(([key]) => key === '_serialized')?.[1];
-          if (serialized !== undefined) {
-            messageId = String(serialized);
-          }
-        } else if (typeof idValue === 'string') {
-          messageId = idValue;
-        }
-      } else if (typeof result === 'string') {
-        messageId = result;
-      }
-
-      console.log(`[WA-Bridge-Main] Mensagem despachada com sucesso para ${target}! ID: ${messageId}`);
-      return messageId;
+      return extractMessageId(result);
 
     } catch (err: unknown) {
       lastError = err instanceof Error ? err : new Error(String(err));
-      console.warn(`[WA-Bridge-Main] Falha na variante ${target}: ${lastError.message}`);
     }
   }
 
   throw lastError || new Error(`Não foi possível enviar para o número ${to}. Verifique se possui WhatsApp ativo.`);
+}
+
+/**
+ * Extrai o `_serialized` id do retorno de envio do wa-js (`SendMessageReturn`).
+ * Aceita `{ id: { _serialized } }`, `{ id: string }` ou a própria string.
+ */
+function extractMessageId(result: unknown): string {
+  if (typeof result === 'string') return result;
+  if (result && typeof result === 'object') {
+    const idValue: unknown = Object.entries(result).find(([key]) => key === 'id')?.[1];
+    if (idValue && typeof idValue === 'object') {
+      const serialized: unknown = Object.entries(idValue).find(([key]) => key === '_serialized')?.[1];
+      if (serialized !== undefined) return String(serialized);
+    } else if (typeof idValue === 'string') {
+      return idValue;
+    }
+  }
+  return 'ok';
+}
+
+/**
+ * Monta o conteúdo aceito por `WPP.chat.sendFileMessage`. O wa-js aceita um
+ * `data:` URL, um Blob/File ou uma URL http(s). Quando o chamador envia base64
+ * PURO (sem prefixo `data:`), montamos o `data:` URL com o mimetype informado.
+ */
+function buildMediaContent(content: string, mimetype?: string): string {
+  const trimmed = content.trim();
+  if (/^(data:|https?:|blob:)/i.test(trimmed)) {
+    return trimmed;
+  }
+  const mime = mimetype && mimetype.trim() ? mimetype.trim() : 'application/octet-stream';
+  return `data:${mime};base64,${trimmed}`;
+}
+
+// Envio de ARQUIVO com o mesmo fallback automático de 8/9 dígitos do texto.
+async function dispatchFileWithFallback(payload: SendMediaPayload): Promise<string> {
+  const targets = getDestinationVariants(payload.to);
+  const content = buildMediaContent(payload.content, payload.mimetype);
+
+  const options: Record<string, unknown> = { createChat: true };
+  if (payload.filename) options.filename = payload.filename;
+  if (payload.caption) options.caption = payload.caption;
+  if (payload.mimetype) options.mimetype = payload.mimetype;
+  if (payload.type) options.type = payload.type;
+  if (payload.isPtt !== undefined) options.isPtt = payload.isPtt;
+  Object.assign(options, payload.options ?? {});
+
+  let lastError: Error | null = null;
+
+  for (const target of targets) {
+    try {
+      // 1. Cria a conversa e abre na tela (sem reload)
+      const chat = getWppChat();
+      try {
+        if (typeof chat?.find === 'function') {
+          await chat.find(target);
+        }
+        if (typeof chat?.openChatBottom === 'function') {
+          await chat.openChatBottom(target);
+        }
+      } catch { /* abertura é best-effort; o envio cria o chat via createChat */ }
+
+      // 2. Envia o arquivo
+      const result: unknown = typeof chat?.sendFileMessage === 'function'
+        ? await chat.sendFileMessage(target, content, options)
+        : undefined;
+
+      if (result === undefined) {
+        throw new Error(`WPP.chat.sendFileMessage indisponível (${getWppDiagnostics()})`);
+      }
+
+      return extractMessageId(result);
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  throw lastError || new Error(`Não foi possível enviar o anexo para ${payload.to}. Verifique se possui WhatsApp ativo.`);
 }
 
 function sanitizeMessage(raw: unknown): InboundMessageEvent {
@@ -1367,9 +1091,7 @@ function postToIsolated(type: string, payload: unknown, correlationId?: string, 
 
 async function initWA(): Promise<void> {
   try {
-    console.log('[WA-Bridge-Main] Waiting for WhatsApp Webpack onReady...');
     await ensureWebpackReady();
-    console.log('[WA-Bridge-Main] WPP loader ready. Initializing events...');
 
     const wpp = resolveWpp();
     if (!wpp) {
@@ -1384,7 +1106,6 @@ async function initWA(): Promise<void> {
     });
 
     wpp.on?.('conn.main_ready', () => {
-      console.log('[WA-Bridge-Main] WPP event: conn.main_ready');
       postToIsolated('WPP_READY', {
         authenticated: typeof conn?.isRegistered === 'function' ? conn.isRegistered() : true,
         myId: typeof conn?.getMyUserId === 'function' ? conn.getMyUserId() : null
@@ -1392,7 +1113,6 @@ async function initWA(): Promise<void> {
     });
 
     wpp.on?.('conn.authenticated', () => {
-      console.log('[WA-Bridge-Main] WPP event: authenticated');
       postToIsolated('WPP_AUTH_STATE', {
         authenticated: true,
         myId: typeof conn?.getMyUserId === 'function' ? conn.getMyUserId() : null
@@ -1400,7 +1120,6 @@ async function initWA(): Promise<void> {
     });
 
     wpp.on?.('conn.logout', () => {
-      console.log('[WA-Bridge-Main] WPP event: logout');
       postToIsolated('WPP_AUTH_STATE', { authenticated: false });
     });
 
@@ -1509,11 +1228,31 @@ function boot(): void {
             `Verifique o WhatsApp Web na tela.`
           );
         }
-        if (verification.status === 'pending') {
-          console.warn('[WA-Bridge-Main] Envio ainda pendente (relógio) após 8s — conexão instável com o WhatsApp Web.');
-        }
 
         postToIsolated('WPP_SEND_TEXT_RESULT', { success: true, messageId, target: p.to }, correlationId);
+        break;
+      }
+
+      case 'WPP_SEND_MEDIA': {
+        const p = payload as SendMediaPayload | undefined;
+        if (!p || !p.to || !p.content) {
+          throw new Error('Parâmetros "to" e "content" são obrigatórios para enviar anexo');
+        }
+
+        if (typeof getWppChat()?.sendFileMessage !== 'function') {
+          const fileReady = await waitForFileModule(6000);
+          if (!fileReady) {
+            throw new Error(
+              `Módulo de envio de arquivos do WhatsApp Web indisponível (${getWppDiagnostics()}). ` +
+              `Recarregue a extensão e a página do WhatsApp Web; se persistir, o wa-js pode estar incompatível com a versão atual do WhatsApp Web.`
+            );
+          }
+        }
+
+        // Despacha com fallback automático de 8/9 dígitos
+        const messageId = await dispatchFileWithFallback(p);
+
+        postToIsolated('WPP_SEND_MEDIA_RESULT', { success: true, messageId, target: p.to }, correlationId);
         break;
       }
 
@@ -1613,10 +1352,6 @@ function boot(): void {
         // reload (~40s+ de readiness cada) e a exportação ficava inviável.
         // 60% mantém a proteção OOM sem reloads em rajada.
         if (heapPct > 0.6) {
-          console.warn(
-            `[WA-Bridge-Main] Heap em ${(heapPct * 100).toFixed(0)}% do limite — ` +
-              'sinalizando pressão de memória (vazamento interno do WhatsApp Web em getMessages).'
-          );
           postToIsolated(
             'WPP_GET_MESSAGES_RESULT',
             { chatId: p.chatId, memoryPressure: true, heapPct },
@@ -1634,15 +1369,11 @@ function boot(): void {
         }
 
         const fetchPage = async (): Promise<unknown> =>
-          traceAsync(
-            `getMessages(count=${pageSize})`,
-            p.chatId,
-            () => getMessagesFn(p.chatId, {
-              count: pageSize,
-              direction: 'before',
-              id: p.before
-            })
-          );
+          getMessagesFn(p.chatId, {
+            count: pageSize,
+            direction: 'before',
+            id: p.before
+          });
 
         const pageLen = (v: unknown): number => (Array.isArray(v) ? v.length : 0);
 
@@ -1653,13 +1384,11 @@ function boot(): void {
         // do chat (sem âncora); páginas seguintes saem do store já em
         // memória, sem hidratação por página (só quando esgotar o store).
         if (!p.before) {
-          const hydrated = await hydrateEarlierMsgs(p.chatId, 30, 45_000);
-          logSampleForce(`hidratação em massa: ${hydrated} msgs`, p.chatId);
+          await hydrateEarlierMsgs(p.chatId, 30, 45_000);
         }
 
         let rawMsgs: unknown = await fetchPage();
         trackMsgModels(p.chatId, rawMsgs);
-        logSample(`página: pós-fetch (${pageLen(rawMsgs)} msgs)`, p.chatId);
 
         // Store ainda insuficiente (hidratação em massa cortada por prazo ou
         // conversa enorme): complementa com teto CURTO (2 rodadas, 8s) — o
@@ -1672,12 +1401,9 @@ function boot(): void {
           if (hydrated <= 0) break; // sem histórico restante ou API indisponível
           rawMsgs = await fetchPage();
           trackMsgModels(p.chatId, rawMsgs);
-          logSampleForce(`página retry ${rounds} (${pageLen(rawMsgs)} msgs)`, p.chatId);
         }
 
-        logSample(`página: pré-sanitize (${pageLen(rawMsgs)} msgs)`, p.chatId);
         const messages = (Array.isArray(rawMsgs) ? rawMsgs : []).map(sanitizeMessage);
-        logSample('página: pós-sanitize', p.chatId);
 
         // Estado do fim de histórico: o WhatsApp marca
         // `msgLoadState.noEarlierMsgs` quando não sobra nada antigo para
@@ -1686,7 +1412,6 @@ function boot(): void {
         const hydratedChat = resolveChatModel(p.chatId);
         const exhausted = Boolean(hydratedChat?.msgs?.msgLoadState?.noEarlierMsgs);
 
-        logSample(`página: pré-resposta (${messages.length} msgs serializadas)`, p.chatId);
         postToIsolated(
           'WPP_GET_MESSAGES_RESULT',
           { chatId: p.chatId, messages, exhausted },
@@ -1705,7 +1430,6 @@ function boot(): void {
         let batchChatId = '';
         let batch: unknown[] = [];
         const chatsInScan = new Set<string>();
-        let sampleLogged = false;
 
         // IMPORTANTE: batches são fire-and-forget SEM correlationId — se
         // carregassem o id do request, o listener do isolated resolveria o
@@ -1716,12 +1440,6 @@ function boot(): void {
         let batchCount = 0;
         const sendBatch = (chatId: string, messages: unknown[]): void => {
           batchCount += 1;
-          if (batchCount <= 3 || batchCount % 1000 === 0) {
-            console.info(
-              `[WA-Bridge-Stream] batch ${batchCount}: chat=${chatId.slice(0, 20)}, ` +
-                `msgs=${messages.length}`
-            );
-          }
           postToIsolated('WPP_EXPORT_STREAM_BATCH', { chatId, messages });
         };
 
@@ -1729,54 +1447,6 @@ function boot(): void {
           (chatId, flatRow) => {
             if (sp?.cancelled?.()) throw new Error('EXPORT_CANCELLED');
             chatsInScan.add(chatId);
-            if (!sampleLogged) {
-              sampleLogged = true;
-              // Amostra do row crus (shape real): keys + preview dos campos
-              // que o sanitize lê — evidência p/ ajustar o mapeamento.
-              try {
-                const keys = Object.keys(flatRow as Record<string, unknown>);
-                console.info('[WA-Bridge-Main] IDB row achatado (amostra): keys=', keys.join(','));
-                const fr = flatRow as Record<string, unknown>;
-                for (const k of ['id', 'chatId', 't', 'body', 'msg', 'type', 'fromMe', 'from', 'to']) {
-                  const v = fr[k];
-                  const preview = v !== null && typeof v === 'object'
-                    ? `{obj: ${Object.keys(v as Record<string, unknown>).slice(0, 8).join(',')}}`
-                    : String(v ?? '').slice(0, 60);
-                  console.info(`[WA-Bridge-Main]   ${k} = ${preview}`);
-                }
-                // O conteúdo textual não está no row (body='', msg='') —
-                // candidato: msgRowOpaqueData (blob do WA Web). Logar tipo,
-                // keys e preview p/ identificar o formato.
-                const opaque = fr.msgRowOpaqueData;
-                if (opaque === null || opaque === undefined) {
-                  console.info('[WA-Bridge-Main]   msgRowOpaqueData = (ausente)');
-                } else if (opaque instanceof Uint8Array) {
-                  const head = Array.from(opaque.slice(0, 24))
-                    .map((b) => b.toString(16).padStart(2, '0'))
-                    .join(' ');
-                  console.info(
-                    `[WA-Bridge-Main]   msgRowOpaqueData = Uint8Array(${opaque.length}) head=[${head}]`
-                  );
-                } else if (typeof opaque === 'object') {
-                  const okeys = Object.keys(opaque as Record<string, unknown>);
-                  console.info(
-                    `[WA-Bridge-Main]   msgRowOpaqueData = object keys=[${okeys.join(',')}]`
-                  );
-                  const o = opaque as Record<string, unknown>;
-                  for (const k of okeys.slice(0, 8)) {
-                    const v = o[k];
-                    const preview = v instanceof Uint8Array
-                      ? `Uint8Array(${v.length}) [${Array.from(v.slice(0, 12)).map((b) => b.toString(16).padStart(2, '0')).join(' ')}]`
-                      : v !== null && typeof v === 'object'
-                        ? `{obj: ${Object.keys(v as Record<string, unknown>).slice(0, 8).join(',')}}`
-                        : String(v ?? '').slice(0, 80);
-                    console.info(`[WA-Bridge-Main]     .${k} = ${preview}`);
-                  }
-                } else {
-                  console.info(`[WA-Bridge-Main]   msgRowOpaqueData = ${typeof opaque}: ${String(opaque).slice(0, 80)}`);
-                }
-              } catch { /* amostra é best-effort */ }
-            }
             if (chatId !== batchChatId) {
               // Troca de chat: descarrega o batch pendente (fire-and-forget,
               // memória O(batch)).
@@ -1804,13 +1474,6 @@ function boot(): void {
           batch = [];
         }
 
-        logSampleForce(
-          `IDB stream: varredura completa (${result.scanned} rows, chats=${chatsInScan.size}, lastRowId=${result.lastRowId})`
-        );
-        console.info(
-          `[WA-Bridge-Stream] DONE: ${result.scanned} rows, ${chatsInScan.size} chats, ` +
-            `${batchCount} batches enviados`
-        );
         postToIsolated(
           'WPP_EXPORT_STREAM_DONE',
           { scanned: result.scanned, chats: chatsInScan.size, batches: batchCount },
@@ -1834,21 +1497,15 @@ function boot(): void {
         // antes faz o anexo tardio (até ~1.8GB observado) ficar retido no
         // MsgStore global até o fim da exportação (salto 387MB→2198MB no
         // log entre release e o próximo chat).
-        logSampleForce('release: antes da quiescência', p.chatId);
         const chatId: string = p.chatId;
-        await traceAsync('waitForStoreQuiesce', chatId, () => waitForStoreQuiesce(chatId));
-        const result = traceSync('releaseChatMsgs', chatId, () => releaseChatMsgs(chatId));
-        logSampleForce(`release: fim (global=${result.purgedFromGlobal ?? 'n/d'})`, chatId);
-        if (!result.released) {
-          console.info(`[WA-Bridge-Main] Liberação de ${p.chatId} ignorada: ${result.reason}`);
-        }
+        await waitForStoreQuiesce(chatId);
+        const result = releaseChatMsgs(chatId);
 
         postToIsolated('WPP_RELEASE_CHAT_RESULT', { chatId: p.chatId, ...result }, correlationId);
         break;
       }
 
       default:
-        console.warn('[WA-Bridge-Main] Unhandled message type:', type);
     }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
