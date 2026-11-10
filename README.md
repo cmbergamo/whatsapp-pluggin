@@ -13,6 +13,7 @@ Este repositório possui documentação arquitetural e técnica exaustiva para p
 | **[ARCHITECTURE.md](./ARCHITECTURE.md)** | Topologia do monorepo, separação dos mundos `MAIN` e `ISOLATED` do MV3, fluxo de dados e diagrama de sequência. |
 | **[AGENT_INSTRUCTIONS.md](./AGENT_INSTRUCTIONS.md)** | **Leitura obrigatória para LLMs e Code Agents**: As 10 regras inegociáveis, convenções de código e restrições de build. |
 | **[API_SPECIFICATION.md](./API_SPECIFICATION.md)** | Contratos de dados IPC, payloads de Webhook de saída (Push), Polling de entrada (Pull), endpoints REST e Schema SQLite com a View `v_faq_turnos`. |
+| **[INTEGRATION_API.md](./INTEGRATION_API.md)** | **API de integração para programas externos** (otimizada para LLMs): contratos canônicos de envio, os 4 canais (Polling, Bridge REST/WS, Webhook, WS externo), exemplos curl/Python/JS e semântica anti-ban. |
 | **[TROUBLESHOOTING.md](./TROUBLESHOOTING.md)** | Catálogo de erros conhecidos, causas raízes solucionadas (erros de Webpack, import em content scripts, 9º dígito) e procedimentos de resolução. |
 
 ---

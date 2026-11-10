@@ -2,6 +2,8 @@
 
 Este documento define todos os contratos de dados, protocolos IPC internos, formatos de payload de Webhook/Polling e schemas do banco SQLite do projeto.
 
+> **Integração para programas externos**: para um guia focado em **enviar/receber mensagens** a partir de outros programas (LLMs, n8n, Python, Node.js), consulte **[INTEGRATION_API.md](./INTEGRATION_API.md)**. Este `API_SPECIFICATION.md` é a referência **interna/exaustiva**; o `INTEGRATION_API.md` é a **API de consumo**.
+
 ---
 
 ## 1. Protocolo de Comunicação IPC Interno (Chrome Extension)

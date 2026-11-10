@@ -308,6 +308,23 @@ Este guia reúne o histórico completo de erros encontrados durante o desenvolvi
 - **Lição 12 (trabalho caro uma vez, não a cada iteração)**: operação de setup caro (hidratar histórico) dentro do loop de consumo vira quadrático quando o loop avança pelo próprio output do setup. Carregar o máximo possível uma vez (budget/limits definidos) e consumir do cache no loop é o padrão correto para leitura de store com paginação.
 - **Verificação**: `npm run build` ✓; `npx tsc --noEmit` ✓; `node --test extension/test/exporter.test.mjs` 8/8 ✓ (incl. retry de hidratação e dedupe de âncora).
 
+### 20. `npm test` → `spawn node ENOENT` no Windows (harness do Bridge E2E)
+
+- **Sintoma**: `node bridge/test/bridge-e2e.test.mjs` (parte do `npm test`) aborta imediatamente com `Error: spawn node ENOENT` (`errno -4058`), antes de qualquer asserção. No Linux/WSL o mesmo comando passa.
+- **Causa Raiz**: o teste faz `spawn('node', ['dist/server.js', ...])` **sem `shell: true`**. No Windows o executável é `node.exe` e, a partir do shell/runner usado, o loader do Node não resolve o nome `node` no `PATH` — `spawn` sem shell não aplica a resolução de `PATHEXT`. Não é bug do bridge nem dos contratos; é do harness de teste.
+- **Solução Aplicada (contorno, sem alterar o harness)**: suba o servidor manualmente e exercite os contratos (fluxo idêntico ao do teste):
+  ```bash
+  npm run build:bridge
+  node bridge/dist/server.js --port 38099 --key test-secret-123 &   # ou serviço gerenciado
+  curl http://127.0.0.1:38099/health                               # 200
+  curl -X POST http://127.0.0.1:38099/api/messages/send \
+    -H "X-API-Key: test-secret-123" -H "Content-Type: application/json" \
+    -d '{"to":"5511999999999","message":"x"}'                      # 503 sem extensão; 400 se payload inválido
+  ```
+  Para o caminho completo (202 + passthrough de anexo + `/ws/events`), conecte um **mock da extensão** em `ws://127.0.0.1:38099/ws/extension?token=<key>` respondendo aos comandos com `{id, action, success, data}`.
+- **Correção definitiva sugerida** (quando for tocar o harness): usar `process.execPath` em vez da string `'node'` no `spawn`, ou `spawn('node', [...], { shell: true })`. `process.execPath` é a opção portátil e preferível.
+- **Lição 13 (testes cross-OS não podem assumir resolução de `PATH`)**: sempre que um teste gera um processo filho por nome de binário, use `process.execPath` (para Node) ou resolva o caminho absoluto. Validar a suíte em Windows **e** Linux evita "passa no CI, quebra no dev".
+
 ## 🩺 Checklist Rápido de Diagnóstico para o Desenvolvedor
 
 Se algo não estiver funcionando:
