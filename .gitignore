@@ -6,6 +6,16 @@ build/
 *.tsbuildinfo
 release/
 .env
-.env.local
+.env.*
 # Análise temporária de pacote wa-js (não versionar)
 temp-wa4/
+sessions/
+auth/
+.wwebjs_auth/
+storageState.json
+cookies.json
+*.pem
+*.key
+*.db
+*.sqlite
+*.sqlite3
